@@ -42,3 +42,27 @@ function Invoke-SpkRouterCargo {
         Pop-Location
     }
 }
+
+# Windowsのファイル版では初回版の第4成分も0として格納される。
+function Get-SpkRouterFileVersion {
+    param([Parameter(Mandatory)][System.Diagnostics.FileVersionInfo]$Info)
+
+    $version = [version]::new($Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
+    if ($version.Revision -eq 0) { return $version.ToString(3) }
+    return $version.ToString(4)
+}
+
+function Read-SpkRouterDefinition {
+    param([Parameter(Mandatory)][string]$ProjectRoot)
+
+    $definition = Get-Content -LiteralPath (Join-Path $ProjectRoot 'tool.json') -Raw | ConvertFrom-Json
+    $version = $definition.version
+    [version]$parsed = $null
+    if ($version -isnot [string] -or
+        $version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[1-9][0-9]*)?\z' -or
+        -not [version]::TryParse($version, [ref]$parsed) -or
+        ($parsed.Major, $parsed.Minor, $parsed.Build, $parsed.Revision | Where-Object { $_ -gt 65535 })) {
+        throw '製品定義の版番号が不正です。'
+    }
+    return $definition
+}
