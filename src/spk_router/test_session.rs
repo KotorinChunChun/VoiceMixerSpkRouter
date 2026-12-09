@@ -117,6 +117,9 @@ fn resolve(id: &str) -> Result<String, String> {
 struct OutputPatch {
     device_id: Option<FixtureId>,
     enabled: Option<bool>,
+    backend: Option<crate::config::OutputBackend>,
+    bridge_device: Option<FixtureId>,
+    channels: Option<[u16; 2]>,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -177,6 +180,16 @@ impl Patch {
                 if let Some(enabled) = patch.enabled {
                     next.outputs[i].enabled = enabled;
                 }
+                let selection = &mut next.outputs[i].selection;
+                if let Some(backend) = patch.backend {
+                    selection.backend = backend;
+                }
+                if let Some(device) = patch.bridge_device {
+                    selection.device = device.id().into();
+                }
+                if let Some(channels) = patch.channels {
+                    selection.channels = channels;
+                }
             }
         }
         next
@@ -235,6 +248,16 @@ fn issue(code: &'static str, field: &'static str, severity: &'static str) -> Iss
     }
 }
 
+fn resolve_output(output: &crate::config::Output) -> Option<String> {
+    if output.selection.backend.windows_endpoint() {
+        resolve(&output.endpoint_id).ok()
+    } else {
+        resolve(&output.selection.device)
+            .ok()
+            .map(|device| format!("{}://{device}", output.selection.backend.key()))
+    }
+}
+
 fn assess(next: &Settings) -> (Option<Route>, Vec<Issue>) {
     let mut issues = Vec::new();
     let mut inspection = next.clone();
@@ -250,15 +273,14 @@ fn assess(next: &Settings) -> (Option<Route>, Vec<Issue>) {
     let source = next.input_enabled[0]
         .then(|| resolve(&next.device_id).ok())
         .flatten();
-    let destinations = next
-        .outputs
-        .each_ref()
-        .map(|output| resolve(&output.endpoint_id).ok());
+    let destinations = next.outputs.each_ref().map(resolve_output);
     if next.input_enabled[0] && source.is_none() && inspection.mode != Mode::Device {
         issues.push(issue("device_unavailable", "inputDeviceId", "warning"));
     }
     for (i, output) in next.outputs.iter().enumerate() {
-        if !output.enabled || inspection.mode == Mode::Stopped {
+        if output.selection.backend.windows_endpoint()
+            && (!output.enabled || inspection.mode == Mode::Stopped)
+        {
             if destinations[i].is_none() && !output.endpoint_id.is_empty() {
                 issues.push(issue("device_unavailable", OUTPUT_FIELDS[i], "warning"));
             }
@@ -271,6 +293,10 @@ fn assess(next: &Settings) -> (Option<Route>, Vec<Issue>) {
     }
     if route.is_some()
         && next.outputs.iter().all(|o| o.enabled)
+        && next
+            .outputs
+            .iter()
+            .all(|o| o.selection.backend.windows_endpoint())
         && same_endpoint(destinations[0].as_deref(), destinations[1].as_deref())
     {
         issues.push(issue("output_1_preferred", OUTPUT_FIELDS[1], "warning"));
@@ -316,6 +342,8 @@ impl Session {
             "phase": phase,
             "inputEnabled": self.settings.input_enabled,
             "outputsEnabled": self.settings.outputs.each_ref().map(|o| o.enabled),
+            "outputBackends": self.settings.outputs.each_ref().map(|o| o.selection.backend),
+            "outputChannels": self.settings.outputs.each_ref().map(|o| o.selection.channels),
             "effectiveOutputs": self.effective.as_ref().map(|r| &r.outputs),
             "browserPort": self.settings.browser_port,
             "overlayMode": self.settings.overlay_mode,
@@ -414,8 +442,12 @@ impl Session {
                 .and_then(Value::as_array)
                 .is_some_and(|outputs| {
                     outputs.iter().filter_map(Value::as_object).any(|out| {
-                        out.keys()
-                            .any(|k| !matches!(k.as_str(), "deviceId" | "enabled"))
+                        out.keys().any(|k| {
+                            !matches!(
+                                k.as_str(),
+                                "deviceId" | "enabled" | "backend" | "bridgeDevice" | "channels"
+                            )
+                        })
                     })
                 })
         });
@@ -517,9 +549,11 @@ impl Session {
                 response["candidate"] = json!({
                     "mode": next.available_mode(next.mode),
                     "outputsEnabled": next.outputs.each_ref().map(|o| o.enabled),
+                    "outputBackends": next.outputs.each_ref().map(|o| o.selection.backend),
+                    "outputChannels": next.outputs.each_ref().map(|o| o.selection.channels),
                     "effectiveOutputs": route.map(|r| r.outputs),
                     "resolvedInputDevice": next.input_enabled[0].then(|| resolve(&next.device_id).ok()).flatten(),
-                    "resolvedOutputDevices": next.outputs.each_ref().map(|o| resolve(&o.endpoint_id).ok())
+                    "resolvedOutputDevices": next.outputs.each_ref().map(resolve_output)
                 });
                 return (response, false);
             }

@@ -52,6 +52,65 @@ internal sealed class PortAudioWdm : IDisposable
         return (int)device.DefaultSampleRate;
     }
 
+    public int FindOutput(string name)
+    {
+        int count = deviceCount();
+        Check(count, "機器の列挙");
+        int match = -1;
+        for (int index = 0; index < count; index++)
+        {
+            if (WdmDevice(index) is not DeviceInfo device || device.MaxOutputChannels < 2 ||
+                !string.Equals(Decode(device.Name), name, StringComparison.Ordinal))
+                continue;
+            if (match >= 0)
+                throw new InvalidOperationException("同名のWDM-KS出力が複数あり選択先を特定できません。");
+            match = index;
+        }
+        return match >= 0 ? match : throw new InvalidOperationException("指定されたWDM-KS出力がありません。");
+    }
+
+    public delegate bool Fill(Span<float> output);
+
+    public unsafe void Stream(int index, int rate, Fill fill, Task reader, Action ready)
+    {
+        if (WdmDevice(index) is not DeviceInfo device || device.MaxOutputChannels < 2)
+            throw new InvalidOperationException("指定されたステレオWDM-KS出力がありません。");
+        var output = new StreamParameters
+        {
+            Device = index, ChannelCount = 2, SampleFormat = Float32,
+            SuggestedLatency = device.DefaultLowOutputLatency
+        };
+        StreamCallback callback = (_, outputBuffer, frames, _, _, _) =>
+        {
+            if (outputBuffer == 0 || frames > int.MaxValue / 2)
+                return 2;
+            return fill(new Span<float>((void*)outputBuffer, (int)frames * 2)) ? 0 : 2;
+        };
+        Check(open(out nint stream, 0, ref output, rate, 0, 0, callback, 0), "出力を開く");
+        try
+        {
+            Check(start(stream), "再生を開始");
+            ready();
+            while (!reader.IsCompleted)
+            {
+                int state = active(stream);
+                Check(state, "再生状態の確認");
+                if (state == 0)
+                    throw new InvalidOperationException("WDM-KS出力が停止しました。");
+                Thread.Sleep(20);
+            }
+            reader.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            if (active(stream) == 1)
+                _ = abort(stream);
+            int result = close(stream);
+            GC.KeepAlive(callback);
+            Check(result, "出力を解放");
+        }
+    }
+
     public object[] List()
     {
         int count = deviceCount();

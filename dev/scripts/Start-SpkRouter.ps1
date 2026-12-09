@@ -20,6 +20,8 @@ if ($Debug) {
     # ソース修正後も、起動中のEXEを再リンクせず終了指示を送れるようにする。
     if ($Mode -ne 'Stop' -or -not (Test-Path -LiteralPath $executable -PathType Leaf)) {
         Invoke-SpkRouterCargo -ProjectRoot $projectRoot -Operation DebugBuild
+        $audioOutput = Join-Path (Split-Path -Parent $executable) 'audio-output'
+        & (Join-Path $PSScriptRoot 'Build-AudioOutput.ps1') -Destination $audioOutput
     }
 }
 

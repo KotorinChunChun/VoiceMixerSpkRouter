@@ -26,6 +26,21 @@ pub struct RenderHandle {
     level_probe: Arc<LevelProbe>,
 }
 impl RenderHandle {
+    #[cfg(windows)]
+    pub(crate) fn from_bridge(
+        stop: Arc<AtomicBool>,
+        join: JoinHandle<()>,
+        status: DeviceWorkerStatus,
+        level_probe: Arc<LevelProbe>,
+    ) -> Self {
+        Self {
+            stop,
+            join: Some(join),
+            status,
+            padding_frames: Arc::new(AtomicU32::new(0)),
+            level_probe,
+        }
+    }
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {

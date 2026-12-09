@@ -42,6 +42,7 @@ pub fn run(output: &Path) -> Result<(), String> {
                 Command::ResetPage => editor.reset_page(),
                 Command::KeyChanged => editor.key_selection_changed(),
                 Command::InputChanged => editor.input_selection_changed(),
+                Command::OutputBackendChanged => editor.output_backend_changed(),
                 Command::Save => match editor.read() {
                     Ok(next) => {
                         std::fs::write(

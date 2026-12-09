@@ -126,6 +126,7 @@ pub struct NodeRuntimeManager {
     default_endpoint_bindings: Mutex<HashMap<NodeId, String>>,
     node_errors: Mutex<HashMap<NodeId, String>>,
     latency_io: Mutex<LatencyIoConfig>,
+    render_overrides: Mutex<HashMap<NodeId, crate::windows::render_bridge::BridgeOutput>>,
 }
 
 impl NodeRuntimeManager {
@@ -149,11 +150,25 @@ impl NodeRuntimeManager {
             default_endpoint_bindings: Mutex::new(HashMap::new()),
             node_errors: Mutex::new(HashMap::new()),
             latency_io: Mutex::new(LatencyIoConfig::default()),
+            render_overrides: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn set_latency_io(&self, config: LatencyIoConfig) {
         *self.latency_io.lock() = config;
+    }
+
+    pub fn set_render_override(
+        &self,
+        id: NodeId,
+        output: Option<crate::windows::render_bridge::BridgeOutput>,
+    ) {
+        let mut overrides = self.render_overrides.lock();
+        if let Some(output) = output {
+            overrides.insert(id, output);
+        } else {
+            overrides.remove(&id);
+        }
     }
 
     pub fn any_recorder_recording(&self) -> bool {
@@ -615,10 +630,19 @@ impl NodeRuntimeManager {
             | NodeProperties::LogOutput { .. } => Ok(ActiveResource::Marker),
             NodeProperties::Monitor { endpoint_id, .. }
             | NodeProperties::VirtualDevice { endpoint_id, .. } => {
-                let ring = io_ring();
-                let endpoint_id = resolve_endpoint_id(endpoint_id, DeviceDirection::Render)?;
-                let exclusive = self.latency_io.lock().render_exclusive;
-                let handle = start_render_with_exclusive(endpoint_id, ring.clone(), exclusive)?;
+                let output = self.render_overrides.lock().get(&node.id).cloned();
+                let ring = if output.is_some() {
+                    AudioRingBuffer::new_live_stereo(crate::audio::format::DEFAULT_BLOCK_FRAMES * 4)
+                } else {
+                    io_ring()
+                };
+                let handle = if let Some(output) = output {
+                    crate::windows::render_bridge::start(output, ring.clone())?
+                } else {
+                    let endpoint_id = resolve_endpoint_id(endpoint_id, DeviceDirection::Render)?;
+                    let exclusive = self.latency_io.lock().render_exclusive;
+                    start_render_with_exclusive(endpoint_id, ring.clone(), exclusive)?
+                };
                 self.runtime
                     .bind_sink(node.id, Arc::new(RingOutputSink::new(ring)));
                 self.runtime

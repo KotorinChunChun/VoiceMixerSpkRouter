@@ -1,4 +1,5 @@
-use crate::config::{Mode, Settings};
+use crate::config::{Mode, OutputBackend, Settings};
+use audio_mixer_backend::windows::render_bridge::BridgeOutput;
 use audio_mixer_backend::{
     audio::graph::{
         ApplicationFilter, Edge, EndpointCaptureMode, GraphSnapshot, NodeId, NodeProperties,
@@ -16,6 +17,7 @@ use std::path::Path;
 pub(crate) struct Route {
     pub(super) input: Option<NodeProperties>,
     pub(crate) outputs: [Option<String>; 2],
+    pub(crate) bridges: [Option<BridgeOutput>; 2],
 }
 
 pub(crate) fn endpoint_id(id: &str) -> Result<String, String> {
@@ -67,6 +69,7 @@ pub(crate) fn plan_route(
         return Ok(Route {
             input: None,
             outputs: [None, None],
+            bridges: [None, None],
         });
     }
     let input = match settings.mode {
@@ -109,8 +112,34 @@ pub(crate) fn plan_route(
         Mode::Stopped => unreachable!(),
     };
     let mut outputs: [Option<String>; 2] = [None, None];
+    let mut bridges: [Option<BridgeOutput>; 2] = [None, None];
     for (index, output) in settings.outputs.iter().enumerate() {
         if !output.enabled {
+            continue;
+        }
+        let selection = &output.selection;
+        if !selection.backend.windows_endpoint() {
+            let target = BridgeOutput {
+                backend: selection.backend,
+                device: selection.device.clone(),
+                channels: selection.channels,
+            };
+            let duplicate = bridges.iter().flatten().any(|other| {
+                other.backend == target.backend
+                    && other.device == target.device
+                    && (target.backend == OutputBackend::WdmKs
+                        || target.channels.iter().any(|c| other.channels.contains(c)))
+            });
+            if duplicate {
+                return Err(RouteError::new(
+                    "duplicate_output",
+                    OUTPUT_FIELDS[index],
+                    "出力機器またはチャンネルが重複しています",
+                ));
+            }
+            // Windows既定デバイスへの追従対象と区別する。
+            outputs[index] = Some(format!("{}://{}", target.backend.key(), target.device));
+            bridges[index] = Some(target);
             continue;
         }
         let endpoint = resolve(&output.endpoint_id)
@@ -131,11 +160,19 @@ pub(crate) fn plan_route(
             // 保存されたON/OFFは変えず、1→2の順で同一実デバイスへの二重送信を抑止。
             continue;
         }
+        if selection.backend != OutputBackend::Wasapi {
+            bridges[index] = Some(BridgeOutput {
+                backend: selection.backend,
+                device: endpoint.clone(),
+                channels: [1, 2],
+            });
+        }
         outputs[index] = Some(endpoint);
     }
     Ok(Route {
         input: Some(input),
         outputs,
+        bridges,
     })
 }
 

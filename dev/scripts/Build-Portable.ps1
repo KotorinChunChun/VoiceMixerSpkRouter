@@ -31,8 +31,12 @@ try {
         & npm --prefix browser-extension run build
         if ($LASTEXITCODE -ne 0) { throw '拡張のビルドに失敗しました。' }
     }
+    $audioOutput = Join-Path $buildRoot 'audio-output'
+    if (-not $SkipBuild) {
+        & (Join-Path $PSScriptRoot 'Build-AudioOutput.ps1') -Destination $audioOutput
+    }
     $extension = Join-Path $projectRoot 'browser-extension/dist'
-    foreach ($required in @($executable,(Join-Path $extension 'manifest.json'))) {
+    foreach ($required in @($executable,(Join-Path $extension 'manifest.json'),(Join-Path $audioOutput 'OutputBackendsProbe.exe'),(Join-Path $audioOutput 'portaudio_x64.dll'))) {
         if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "成果物がありません: $required" }
     }
     $output = Join-Path $projectRoot 'release/Publish'
@@ -40,6 +44,7 @@ try {
     $package = Join-Path $stage 'VoiceMixerSpkRouter'
     [void][IO.Directory]::CreateDirectory($package)
     Copy-Item -LiteralPath $executable -Destination (Join-Path $package 'voicemixer-spk.exe')
+    Copy-Item -LiteralPath $audioOutput -Destination (Join-Path $package 'audio-output') -Recurse
     Copy-Item -LiteralPath (Join-Path $projectRoot 'vendor/flacenc-0.5.1/LICENSE') -Destination (Join-Path $package 'LICENSE-flacenc.txt')
     Copy-Item -LiteralPath (Join-Path $projectRoot 'docs/portable-start.html') -Destination (Join-Path $package 'はじめに.html')
     Copy-Item -LiteralPath (Join-Path $projectRoot 'docs/spk-browser-capture.html') -Destination (Join-Path $package 'browser-capture.html')

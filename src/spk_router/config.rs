@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const APP_VERSION: &str = "1.0.18";
+pub const APP_VERSION: &str = "1.0.19";
 pub const APP_NAME: &str = "VoiceMixerSpkRouter";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,12 +86,81 @@ impl OverlayMode {
     }
 }
 
+pub use audio_mixer_backend::windows::render_bridge::OutputBackend;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputSelection {
+    pub backend: OutputBackend,
+    pub device: String,
+    pub channels: [u16; 2],
+}
+impl Default for OutputSelection {
+    fn default() -> Self {
+        Self {
+            backend: OutputBackend::Wasapi,
+            device: String::new(),
+            channels: [1, 2],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredOutput", into = "StoredOutput")]
 pub struct Output {
     pub endpoint_id: String,
     pub name: String,
     pub enabled: bool,
+    pub selection: OutputSelection,
 }
+
+#[derive(Serialize, Deserialize)]
+struct StoredOutput {
+    endpoint_id: String,
+    name: String,
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alternate: Option<StoredAlternate>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredAlternate {
+    enabled: bool,
+    selection: OutputSelection,
+}
+
+impl From<StoredOutput> for Output {
+    fn from(value: StoredOutput) -> Self {
+        let (enabled, selection) = value
+            .alternate
+            .map(|alt| (alt.enabled, alt.selection))
+            .unwrap_or_else(|| (value.enabled, OutputSelection::default()));
+        Self {
+            endpoint_id: value.endpoint_id,
+            name: value.name,
+            enabled,
+            selection,
+        }
+    }
+}
+
+impl From<Output> for StoredOutput {
+    fn from(value: Output) -> Self {
+        let alternate =
+            (value.selection.backend != OutputBackend::Wasapi).then_some(StoredAlternate {
+                enabled: value.enabled,
+                selection: value.selection,
+            });
+        // 旧版で追加方式をWASAPIとして誤送信しないようにする。
+        Self {
+            endpoint_id: value.endpoint_id,
+            name: value.name,
+            enabled: value.enabled && alternate.is_none(),
+            alternate,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -132,11 +201,13 @@ impl Settings {
                     endpoint_id: DEFAULT_CONSOLE_ENDPOINT.into(),
                     name: "既定のデバイス".into(),
                     enabled: false,
+                    selection: OutputSelection::default(),
                 },
                 Output {
                     endpoint_id: String::new(),
                     name: "未選択".into(),
                     enabled: false,
+                    selection: OutputSelection::default(),
                 },
             ],
             browser_port: 18766,
@@ -177,7 +248,9 @@ impl Settings {
                 .iter()
                 .zip(&next.outputs)
                 .any(|(current, next)| {
-                    current.enabled != next.enabled || current.endpoint_id != next.endpoint_id
+                    current.enabled != next.enabled
+                        || current.endpoint_id != next.endpoint_id
+                        || current.selection != next.selection
                 })
     }
 
@@ -204,11 +277,28 @@ impl Settings {
             return Err("ブラウザのポート・認証トークン・ストリームキーを指定してください".into());
         }
         for output in &self.outputs {
-            if output.enabled && output.endpoint_id.is_empty() {
-                return Err("ONにする出力の再生デバイスを選択してください".into());
+            let selection = &output.selection;
+            let device = if selection.backend.windows_endpoint() {
+                &output.endpoint_id
+            } else {
+                &selection.device
+            };
+            if output.enabled && device.trim().is_empty() {
+                return Err("ONにする出力の機器を選択してください".into());
+            }
+            if selection.backend == OutputBackend::Asio {
+                let [left, right] = selection.channels;
+                if left == 0 || right == 0 || left == right {
+                    return Err(
+                        "ASIOの左右には異なる1以上のチャンネル番号を指定してください".into(),
+                    );
+                }
             }
         }
-        if self.outputs.iter().all(|o| o.enabled)
+        if self
+            .outputs
+            .iter()
+            .all(|o| o.enabled && o.selection.backend.windows_endpoint())
             && self.outputs[0].endpoint_id == self.outputs[1].endpoint_id
         {
             return Err("出力1と2には異なる再生デバイスを指定してください".into());
@@ -295,6 +385,35 @@ mod tests {
         next.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), next);
     }
+    #[test]
+    fn old_and_new_output_settings_keep_route_and_labels() {
+        let old_output = serde_json::json!({
+            "endpoint_id": "legacy-endpoint", "name": "試験用", "enabled": true
+        });
+        let mut settings = Settings::defaults_with_token("fixture-only".into());
+        settings.outputs[0] = serde_json::from_value(old_output.clone()).unwrap();
+        settings.output_labels = ["左側".into(), "右側".into()];
+        assert_eq!(settings.outputs[0].selection.backend, OutputBackend::Wasapi);
+        assert_eq!(
+            serde_json::to_value(&settings.outputs[0]).unwrap(),
+            old_output
+        );
+
+        settings.outputs[0].selection = OutputSelection {
+            backend: OutputBackend::Asio,
+            device: "試験用ASIO".into(),
+            channels: [3, 4],
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        settings.save(&path).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["outputs"][0]["enabled"], false);
+        assert_eq!(stored["outputs"][0]["alternate"]["enabled"], true);
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+    }
+
     #[test]
     fn output_selection_and_duplicate_validation() {
         let mut s = Settings::default();

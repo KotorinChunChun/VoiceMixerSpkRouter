@@ -136,6 +136,8 @@ const SETTINGS_HEIGHT: i32 = 580;
 const CONTENT_OFFSET: i32 = 40;
 const HOTKEY_BASE: usize = 1000;
 const APPLICATION_CONTROL: usize = 302;
+const BACKEND_CONTROL: usize = 365;
+use crate::config::OutputBackend;
 const TAB: usize = 12;
 const BROWSER_HELP: usize = 350;
 const BROWSER_SETUP_HELP: usize = 352;
@@ -236,6 +238,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                 if let Some(command) = command {
                     queue(command);
                 }
+            } else if notification == CBN_SELCHANGE as usize
+                && (BACKEND_CONTROL..BACKEND_CONTROL + 2).contains(&id)
+            {
+                queue(Command::OutputBackendChanged);
             } else if notification == CBN_SELCHANGE as usize && id == APPLICATION_CONTROL {
                 queue(Command::AppChanged);
             } else if notification == CBN_SELCHANGE as usize
@@ -370,6 +376,13 @@ pub(super) struct SettingsWindow {
     app_detail: HWND,
     app_values: Vec<(PathBuf, String)>,
     outputs: [HWND; 2],
+    output_backends: [HWND; 2],
+    asio_devices: [HWND; 2],
+    wdm_devices: [HWND; 2],
+    asio_values: [Vec<String>; 2],
+    wdm_values: [Vec<String>; 2],
+    asio_channels: [[HWND; 2]; 2],
+    asio_channel_labels: [[HWND; 2]; 2],
     route_labels: [HWND; 2],
     route_preview: RefCell<Option<(String, Instant)>>,
     route_note: RefCell<String>,
@@ -435,6 +448,13 @@ impl SettingsWindow {
                 app_detail: HWND::default(),
                 app_values: Vec::new(),
                 outputs: [HWND::default(); 2],
+                output_backends: [HWND::default(); 2],
+                asio_devices: [HWND::default(); 2],
+                wdm_devices: [HWND::default(); 2],
+                asio_values: std::array::from_fn(|_| Vec::new()),
+                wdm_values: std::array::from_fn(|_| Vec::new()),
+                asio_channels: [[HWND::default(); 2]; 2],
+                asio_channel_labels: [[HWND::default(); 2]; 2],
                 route_labels: [HWND::default(); 2],
                 route_preview: RefCell::new(None),
                 route_note: RefCell::new(String::new()),
@@ -673,7 +693,33 @@ impl SettingsWindow {
                 )?;
                 check(s.outputs[i], settings.outputs[i].enabled);
                 s.labels[i] = s.edit(&settings.output_labels[i], 340 + i, 80, y, 150)?;
-                s.devices[i + 1] = s.combo(320 + i, 240, y, 492)?;
+                s.output_backends[i] = s.combo(BACKEND_CONTROL + i, 239, y, 155)?;
+                let backend = settings.outputs[i].selection.backend;
+                let index = OutputBackend::ALL
+                    .iter()
+                    .position(|choice| *choice == backend)
+                    .unwrap_or(0);
+                combo_items(
+                    s.output_backends[i],
+                    OutputBackend::ALL.map(|choice| choice.label().to_owned()),
+                    index,
+                );
+                s.devices[i + 1] = s.combo(320 + i, 402, y, 330)?;
+                s.wdm_devices[i] = s.combo(367 + i, 402, y, 330)?;
+                s.asio_devices[i] = s.combo(369 + i, 402, y, 207)?;
+                for (channel, label) in ["L", "R"].into_iter().enumerate() {
+                    let x = 615 + channel as i32 * 58;
+                    let control = 371 + i * 4 + channel * 2;
+                    s.asio_channel_labels[i][channel] =
+                        s.control("STATIC", label, 0, control, x, y + 4, 15, 22)?;
+                    s.asio_channels[i][channel] = s.edit(
+                        &settings.outputs[i].selection.channels[channel].to_string(),
+                        control + 1,
+                        x + 16,
+                        y,
+                        36,
+                    )?;
+                }
             }
             s.control(
                 "BUTTON",
@@ -852,6 +898,12 @@ impl SettingsWindow {
             }
             self.app_path();
             self.input_selection_changed();
+            for hwnd in self.output_backends {
+                unsafe {
+                    SendMessageW(hwnd, CB_SETCURSEL, Some(WPARAM(0)), None);
+                }
+            }
+            self.output_backend_changed();
         }
     }
     pub(super) fn key_selection_changed(&self) {
@@ -1048,9 +1100,77 @@ impl SettingsWindow {
         self.app_values = application_choices(&app);
         let index = self.app_values.iter().position(|v| v.0 == app).unwrap_or(0);
         combo_items(self.app, self.app_values.iter().map(|v| v.1.clone()), index);
+        self.refresh_alternate_outputs();
         self.app_path();
         Ok(())
     }
+    fn selected_backend(&self, i: usize) -> OutputBackend {
+        OutputBackend::ALL
+            .get(selected(self.output_backends[i]))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn refresh_alternate_outputs(&mut self) {
+        let catalog = audio_mixer_backend::windows::render_bridge::catalog().unwrap_or_default();
+        let asio = catalog.asio;
+        let wdm: Vec<_> = catalog
+            .wdm
+            .devices
+            .into_iter()
+            .filter(|device| device.channels >= 2)
+            .map(|device| device.name)
+            .collect();
+        for i in 0..2 {
+            let base = &self.base.outputs[i].selection;
+            refill_alternate(
+                self.asio_devices[i],
+                &mut self.asio_values[i],
+                &asio,
+                if base.backend == OutputBackend::Asio {
+                    &base.device
+                } else {
+                    ""
+                },
+            );
+            refill_alternate(
+                self.wdm_devices[i],
+                &mut self.wdm_values[i],
+                &wdm,
+                if base.backend == OutputBackend::WdmKs {
+                    &base.device
+                } else {
+                    ""
+                },
+            );
+        }
+    }
+
+    pub(super) fn output_backend_changed(&self) {
+        let basic = unsafe { SendMessageW(self.tab, TCM_GETCURSEL, None, None).0 } == 0;
+        for i in 0..2 {
+            let backend = self.selected_backend(i);
+            let visibility = [
+                (self.devices[i + 1], backend.windows_endpoint()),
+                (self.asio_devices[i], backend == OutputBackend::Asio),
+                (self.wdm_devices[i], backend == OutputBackend::WdmKs),
+            ]
+            .into_iter()
+            .chain(
+                self.asio_channels[i]
+                    .into_iter()
+                    .chain(self.asio_channel_labels[i])
+                    .map(|hwnd| (hwnd, backend == OutputBackend::Asio)),
+            );
+            for (hwnd, visible) in visibility {
+                unsafe {
+                    let _ = ShowWindow(hwnd, if basic && visible { SW_SHOW } else { SW_HIDE });
+                }
+            }
+        }
+        self.preview_routes();
+    }
+
     pub(super) fn preview_routes(&self) {
         self.preview_routes_with(crate::engine::routing::endpoint_id);
     }
@@ -1062,13 +1182,20 @@ impl SettingsWindow {
             return;
         }
         let enabled = self.outputs.map(checked);
+        let backends = [self.selected_backend(0), self.selected_backend(1)];
         let ids = std::array::from_fn::<_, 3, _>(|i| {
+            if i > 0 && !backends[i - 1].windows_endpoint() {
+                return "";
+            }
             self.device_values[i]
                 .get(selected(self.devices[i]))
                 .map_or("", |v| v.0.as_str())
         });
         let input_on = checked(self.inputs[0]);
-        let key = format!("{ids:?}:{enabled:?}:{input_on}:{}", self.base.mode as usize);
+        let key = format!(
+            "{ids:?}:{enabled:?}:{backends:?}:{input_on}:{}",
+            self.base.mode as usize
+        );
         let mut preview = self.route_preview.borrow_mut();
         if preview
             .as_ref()
@@ -1107,6 +1234,11 @@ impl SettingsWindow {
             if active {
                 notes.push(format!(
                     "出力{}：入力と同じデバイスです。別のデバイスを選択してください。",
+                    i + 1
+                ));
+            } else if enabled[i] && input_on && !backends[i].windows_endpoint() {
+                notes.push(format!(
+                    "出力{}：再生デバイス入力との循環は機器の配線・設定も確認してください。",
                     i + 1
                 ));
             } else if collision {
@@ -1177,7 +1309,32 @@ impl SettingsWindow {
             } else {
                 settings.outputs[i - 1].endpoint_id = id;
                 settings.outputs[i - 1].name = name;
-                settings.outputs[i - 1].enabled = checked(self.outputs[i - 1]);
+                let row = i - 1;
+                let output = &mut settings.outputs[row];
+                output.enabled = checked(self.outputs[row]);
+                output.selection.backend = self.selected_backend(row);
+                output.selection.device.clear();
+                output.selection.channels = [1, 2];
+                if !output.selection.backend.windows_endpoint() {
+                    let (values, combo) = match output.selection.backend {
+                        OutputBackend::Asio => (&self.asio_values[row], self.asio_devices[row]),
+                        _ => (&self.wdm_values[row], self.wdm_devices[row]),
+                    };
+                    output.selection.device =
+                        values.get(selected(combo)).cloned().unwrap_or_default();
+                }
+                if output.selection.backend == OutputBackend::Asio {
+                    let [left, right] = self.asio_channels[row].map(text);
+                    output.selection.channels = [
+                        left.trim()
+                            .parse()
+                            .map_err(|_| "ASIO左チャンネルの番号を確認してください")?,
+                        right
+                            .trim()
+                            .parse()
+                            .map_err(|_| "ASIO右チャンネルの番号を確認してください")?,
+                    ];
+                }
             }
         }
         settings.application_path = self
@@ -1206,6 +1363,34 @@ impl SettingsWindow {
         Ok(settings)
     }
 }
+fn refill_alternate(combo: HWND, values: &mut Vec<String>, candidates: &[String], saved: &str) {
+    let current = values
+        .get(selected(combo))
+        .map(String::as_str)
+        .unwrap_or(saved)
+        .to_owned();
+    *values = std::iter::once(String::new())
+        .chain(candidates.iter().cloned())
+        .collect();
+    if !values.contains(&current) {
+        values.push(current.clone());
+    }
+    let index = values.iter().position(|name| *name == current).unwrap_or(0);
+    combo_items(
+        combo,
+        values.iter().map(|name| {
+            if name.is_empty() {
+                "未選択".into()
+            } else if candidates.contains(name) {
+                name.clone()
+            } else {
+                format!("{name}（未接続）")
+            }
+        }),
+        index,
+    );
+}
+
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
         unsafe {
@@ -1276,6 +1461,7 @@ impl SettingsWindow {
                 }
             }
         }
+        self.output_backend_changed();
     }
     pub(super) fn set_applying(&self, applying: bool) {
         if applying {
@@ -1356,7 +1542,7 @@ impl SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{checked, SettingsWindow, HOTKEY_BASE, SETTINGS_HEIGHT, SETTINGS_WIDTH};
+    use super::{checked, OutputBackend, SettingsWindow, HOTKEY_BASE, SETTINGS_HEIGHT, SETTINGS_WIDTH};
     use crate::{
         config::Settings,
         key_binding::{key_choices, Hotkey, HOTKEY_COUNT},
@@ -1378,6 +1564,7 @@ mod tests {
         let mut window = SettingsWindow::new(&saved, HICON::default(), "").unwrap();
         window.show();
         let resolve = |_: &str| Ok("same-real-endpoint".into());
+        window.route_preview.borrow_mut().take();
         window.preview_routes_with(resolve);
         assert!(text(window.route_labels[0]).ends_with('△'));
         assert!(text(window.message).contains("同時に使用できません"));
@@ -1459,6 +1646,62 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "実Win32設定窓の出力方式を隔離して切り替える試験"]
+    fn output_backend_controls_keep_independent_drafts() {
+        use super::*;
+        let mut saved = Settings::defaults_with_token("fixture-only".into());
+        saved.outputs[0].endpoint_id = "default://communications".into();
+        saved.outputs[0].name = "通信".into();
+        saved.output_labels = ["左側".into(), "右側".into()];
+        saved.outputs[1].selection.backend = OutputBackend::WdmKs;
+        saved.outputs[1].selection.device = "未接続の試験用WDM".into();
+        let mut window = SettingsWindow::new(&saved, HICON::default(), "").unwrap();
+        window.show();
+        let choose =
+            |combo, index| unsafe { SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None) };
+        assert_eq!(window.selected_backend(0), OutputBackend::Wasapi);
+        assert_eq!(window.selected_backend(1), OutputBackend::WdmKs);
+        assert_eq!(
+            window.read().unwrap().outputs[1].selection,
+            saved.outputs[1].selection
+        );
+
+        combo_items(window.asio_devices[0], ["試験用ASIO".into()], 0);
+        window.asio_values[0] = vec!["試験用ASIO".into()];
+        for (index, backend) in OutputBackend::ALL.into_iter().enumerate() {
+            choose(window.output_backends[0], index);
+            window.output_backend_changed();
+            let visible = |hwnd| unsafe { IsWindowVisible(hwnd).as_bool() };
+            assert_eq!(visible(window.devices[1]), backend.windows_endpoint());
+            assert_eq!(
+                visible(window.wdm_devices[0]),
+                backend == OutputBackend::WdmKs
+            );
+            assert_eq!(
+                visible(window.asio_devices[0]),
+                backend == OutputBackend::Asio
+            );
+            assert_eq!(
+                visible(window.asio_channels[0][0]),
+                backend == OutputBackend::Asio
+            );
+            assert!(visible(window.wdm_devices[1]));
+            assert_visible_layout(&window);
+            window.set_page(0);
+        }
+        set_text(window.asio_channels[0][0], "3");
+        set_text(window.asio_channels[0][1], "4");
+        check(window.outputs[0], true);
+        let draft = window.read().unwrap();
+        assert!(draft.outputs[0].enabled);
+        assert_eq!(draft.outputs[0].endpoint_id, saved.outputs[0].endpoint_id);
+        assert_eq!(draft.outputs[0].selection.backend, OutputBackend::Asio);
+        assert_eq!(draft.outputs[0].selection.channels, [3, 4]);
+        assert_eq!(draft.outputs[1], saved.outputs[1]);
+        assert_eq!(draft.output_labels, saved.output_labels);
+    }
+
     fn select_key(window: &SettingsWindow, row: usize, key: &str) {
         let index = key_choices().iter().position(|value| value == key).unwrap();
         clear();
@@ -1532,7 +1775,25 @@ mod tests {
                 }
                 for (index, controls) in window.pages.borrow().iter().enumerate() {
                     for hwnd in controls {
-                        assert_eq!(IsWindowVisible(*hwnd).as_bool(), index == page);
+                        let output = (0..2).find_map(|slot| {
+                            let backend = window.selected_backend(slot);
+                            if *hwnd == window.devices[slot + 1] {
+                                Some(backend.windows_endpoint())
+                            } else if *hwnd == window.wdm_devices[slot] {
+                                Some(backend == OutputBackend::WdmKs)
+                            } else if *hwnd == window.asio_devices[slot]
+                                || window.asio_channels[slot].contains(hwnd)
+                                || window.asio_channel_labels[slot].contains(hwnd)
+                            {
+                                Some(backend == OutputBackend::Asio)
+                            } else {
+                                None
+                            }
+                        });
+                        assert_eq!(
+                            IsWindowVisible(*hwnd).as_bool(),
+                            index == page && output.unwrap_or(true)
+                        );
                     }
                 }
             }

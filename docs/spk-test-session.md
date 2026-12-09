@@ -34,9 +34,11 @@ cargo build --locked --bin voicemixer-spk --target-dir $build
 | `close-settings` | 追加指定なし | 最後の適用以降の下書きを破棄し、確定設定を保持 |
 | `shutdown` | 追加指定なし | `ok` を返して対象セッションだけ終了 |
 
-`patch` は `mode`、`inputEnabled`（デバイス・アプリ・ブラウザの真偽値3つ）、`inputDeviceId`、`outputs` を指定できます。出力は2要素で、各要素は `null`（変更なし）または `deviceId`・`enabled` の変更分です。経路検証時のモードはトップレベルに指定します。ファイルパス・認証情報は受け付けません。
+`patch` は `mode`、`inputEnabled`（デバイス・アプリ・ブラウザの真偽値3つ）、`inputDeviceId`、`outputs` を指定できます。出力は2要素で、各要素は `null`（変更なし）または `deviceId`・`enabled`・`backend`・`bridgeDevice`・`channels` の変更分です。経路検証時のモードはトップレベルに指定します。ファイルパス・認証情報は受け付けません。
 
 試験用デバイスIDは `default`、`communications`、`speaker`、`speaker-alias`、`headphones`、`cable`、`disconnected`、`unselected`。初期状態は停止、出力1が `default`、出力2は未選択、どちらもOFF。 `default`・`speaker`・`speaker-alias` は同じ試験デバイス、`communications`・`headphones` も同一です。
+
+各出力の `backend` は `wasapi`、`wasapi-low`、`wasapi-exclusive`、`wdm-ks`、`asio` です。WDM-KSとASIOの `bridgeDevice` には試験用デバイスIDを指定します。ASIOの `channels` は1から始まる左右2つの番号です。経路検証の `candidate` と確定後の `state` で `outputBackends`・`outputChannels` を確認できます。
 
 基本設定の編集には `inputEnabled`、`inputDeviceId`、`outputs` に加え、`browserPort`（整数）と `overlayMode`（`off`、`brief`、`always`）を指定できます。キー設定の編集には `hotkeys` を使用します。確定した6件は `state.hotkeys` で確認でき、同じ並び順の配列で、変更しない項目を `null` にします。未割り当ては `key: "None"`、`enabled: false` です。
 

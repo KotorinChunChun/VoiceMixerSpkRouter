@@ -11,6 +11,7 @@ pub mod microphone_recording;
 pub mod process_loopback;
 pub mod process_watcher;
 pub mod reconnect_probe;
+pub mod render_bridge;
 pub mod wasapi_capture;
 pub mod wasapi_render;
 pub mod winmm_capture;

@@ -146,12 +146,21 @@ impl Resident {
             .unwrap_or([None, None]);
         // 出力だけの切替は変更されたMonitorだけを停止する。他方と取得元は維持する。
         for (index, id) in self.outputs.into_iter().enumerate() {
-            if previous_outputs[index] != desired.outputs[index] {
+            let previous_bridge = self
+                .route
+                .as_ref()
+                .and_then(|route| route.bridges[index].as_ref());
+            if previous_outputs[index] != desired.outputs[index]
+                || previous_bridge != desired.bridges[index].as_ref()
+            {
                 backend
                     .nodes
                     .stop_node(id)
                     .map_err(|error| error.to_string())?;
             }
+            backend
+                .nodes
+                .set_render_override(id, desired.bridges[index].clone());
         }
         let mut graph = backend.controller.snapshot();
         configure_graph(&mut graph, self.input, self.outputs, &desired);
@@ -222,9 +231,25 @@ impl Resident {
             )));
         }
         let backend = self.session.backend();
-        for id in self.outputs.into_iter().chain([self.input]) {
+        let mut output_errors = Vec::new();
+        for (index, id) in self.outputs.into_iter().chain([self.input]).enumerate() {
             if let Some(worker) = backend.nodes.device_worker_status(id) {
                 if worker.state != DeviceWorkerState::Running {
+                    if index < 2
+                        && self
+                            .route
+                            .as_ref()
+                            .is_some_and(|route| route.bridges[index].is_some())
+                    {
+                        output_errors.push(format!(
+                            "出力{}: {}",
+                            index + 1,
+                            worker
+                                .last_error
+                                .unwrap_or_else(|| "再接続を待っています".into())
+                        ));
+                        continue;
+                    }
                     return Err(format!(
                         "音声デバイスが切断されました: {}",
                         worker
@@ -317,6 +342,10 @@ impl Resident {
         status.wait_reason = reason;
         if let Some(reason) = reason {
             status.message = reason.detail().into();
+        }
+        for error in output_errors {
+            status.message.push_str(" / ");
+            status.message.push_str(&error);
         }
         Ok(self.with_browser_status(status))
     }
@@ -521,6 +550,96 @@ mod tests {
             settings.browser_port
         ))
         .is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "指定した仮想ケーブルだけに隔離した無音を流す試験"]
+    fn output_backends_play_and_rollback_on_isolated_virtual_cables() {
+        use crate::config::{OutputBackend, OutputSelection};
+        let cable_a = std::env::var("SPK_TEST_CABLE_A").unwrap();
+        let cable_b = std::env::var("SPK_TEST_CABLE_B").unwrap();
+        let wdm_b = std::env::var("SPK_TEST_WDM_B").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let free_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut current = Settings::defaults_with_token("isolated-render-test".into());
+        current.browser_port = free_port.local_addr().unwrap().port();
+        drop(free_port);
+        current.save(&path).unwrap();
+        let mut resident = None;
+        let mut next = current.clone();
+        next.mode = Mode::Browser;
+        next.outputs[0].endpoint_id = cable_a;
+        next.outputs[0].enabled = true;
+        next.outputs[1].endpoint_id = cable_b;
+        let apply = |resident: &mut Option<Resident>, current: &mut Settings, next| {
+            super::super::apply_transaction(resident, current, next, &path, directory.path())
+        };
+        apply(&mut resident, &mut current, next).unwrap();
+        let active = resident.as_ref().unwrap();
+        let backend = active.session.backend().clone();
+        let ids = active.outputs;
+        let lease = backend
+            .edge
+            .acquire_pcm_lease(current.browser_stream_key.clone(), 48_000, 2)
+            .unwrap();
+        let status = |index: usize| backend.nodes.device_worker_status(ids[index]).unwrap();
+        assert_eq!(status(0).state, DeviceWorkerState::Running);
+        let fixed = status(0);
+        println!("WASAPI共有: 起動");
+        for method in [
+            OutputBackend::WasapiLow,
+            OutputBackend::WasapiExclusive,
+            OutputBackend::WdmKs,
+        ] {
+            let mut next = current.clone();
+            next.outputs[1].enabled = true;
+            next.outputs[1].selection = OutputSelection {
+                backend: method,
+                device: if method == OutputBackend::WdmKs {
+                    wdm_b.clone()
+                } else {
+                    String::new()
+                },
+                ..OutputSelection::default()
+            };
+            apply(&mut resident, &mut current, next).unwrap();
+            for _ in 0..20 {
+                backend
+                    .edge
+                    .push_pcm_f32le(&current.browser_stream_key, &[0; 3840])
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(status(0), fixed);
+            assert_eq!(status(1).state, DeviceWorkerState::Running);
+            assert_eq!(status(1).active_method.as_deref(), Some(method.key()));
+            assert_eq!(Settings::load(&path).unwrap(), current);
+            println!("{}: 無音PCMを使って起動・稼働・保存", method.label());
+        }
+        let mut next = current.clone();
+        next.outputs[1].selection = OutputSelection {
+            backend: OutputBackend::Asio,
+            device: "存在しない隔離試験用ASIO".into(),
+            ..OutputSelection::default()
+        };
+        let error = apply(&mut resident, &mut current, next).unwrap_err();
+        assert!(error.contains("ASIOドライバー"), "{error}");
+        assert_eq!(Settings::load(&path).unwrap(), current);
+        assert_eq!(status(0).state, DeviceWorkerState::Running);
+        assert_eq!(status(1).active_method.as_deref(), Some("wdm-ks"));
+        println!("ASIOドライバーなし: 適用拒否・旧設定と出力を復旧");
+        let mut next = current.clone();
+        next.mode = Mode::Stopped;
+        next.input_enabled[2] = false;
+        drop(lease);
+        apply(&mut resident, &mut current, next).unwrap();
+        assert!(ids.into_iter().all(|id| !backend.nodes.is_active(id)));
+        assert!(
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, current.browser_port))
+                .is_ok()
+        );
     }
 
     #[test]

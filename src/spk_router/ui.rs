@@ -235,6 +235,11 @@ impl Ui {
                         }
                     }
                 }
+                Command::OutputBackendChanged => {
+                    if let Some(editor) = &self.editor {
+                        editor.output_backend_changed();
+                    }
+                }
                 Command::AppChanged => {
                     if let Some(editor) = &self.editor {
                         editor.app_path();

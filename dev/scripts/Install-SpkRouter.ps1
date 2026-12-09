@@ -35,12 +35,23 @@ $configPath = Join-Path $Directory 'spk-settings.json'
 if ([string]::Equals([IO.Path]::GetFullPath($build), $executable, [StringComparison]::OrdinalIgnoreCase)) {
     throw '配備先にはCargoのビルド出力先と異なるフォルダーを指定してください。'
 }
+$audioOutput = Join-Path (Split-Path -Parent $build) 'audio-output'
+if (-not $SkipBuild) {
+    & (Join-Path $PSScriptRoot 'Build-AudioOutput.ps1') -Destination $audioOutput
+}
+if (-not (Test-Path -LiteralPath (Join-Path $audioOutput 'OutputBackendsProbe.exe') -PathType Leaf)) {
+    throw '追加音声出力の成果物がありません。'
+}
 try {
     # 起動中の実行ファイルはWindowsのファイルロックで拒否する。強制停止しない。
     Copy-Item -LiteralPath $build -Destination $executable -Force
 } catch {
     throw "実行ファイルを配置できませんでした。起動中ならトレイから終了してください。配備先: $executable`n$($_.Exception.Message)"
 }
+
+$audioTarget = Join-Path $Directory 'audio-output'
+[void][IO.Directory]::CreateDirectory($audioTarget)
+Get-ChildItem -LiteralPath $audioOutput -Force | Copy-Item -Destination $audioTarget -Recurse -Force
 
 # 既存設定は保持し、初回だけEXE自身に生成させる。
 if (-not (Test-Path -LiteralPath $configPath)) {

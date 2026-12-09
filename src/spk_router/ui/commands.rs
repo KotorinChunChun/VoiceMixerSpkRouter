@@ -54,6 +54,7 @@ pub(super) enum Command {
     BrowserSetupHelp = 510,
     OpenRepository = 511,
     ResetPage = 512,
+    OutputBackendChanged = 513,
 }
 impl Command {
     pub(super) fn is_shortcut(self) -> bool {
@@ -97,6 +98,7 @@ impl Command {
             510 => Self::BrowserSetupHelp,
             511 => Self::OpenRepository,
             512 => Self::ResetPage,
+            513 => Self::OutputBackendChanged,
             _ => return None,
         })
     }

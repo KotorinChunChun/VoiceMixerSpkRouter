@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "voicemixer-spk-router"
-version = "1.0.18"
+version = "1.0.19"
 dependencies = [
  "serde",
  "serde_json",

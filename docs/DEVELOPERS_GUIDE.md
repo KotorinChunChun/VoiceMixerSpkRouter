@@ -29,7 +29,7 @@ pwsh -NoProfile -File ./dev/scripts/Build-Installer.ps1で、利用者単位のI
 
 ## ビルドと起動
 
-Windows、RustのMSVCツールチェーン、Visual Studio C++ビルドツール、Node.jsとnpmが必要です。
+Windows、RustのMSVCツールチェーン、Visual Studio C++ビルドツールとCMake、.NET 10 SDK、Node.jsとnpmが必要です。
 
 ```powershell
 git clone https://github.com/KotorinChunChun/VoiceMixerSpkRouter.git
@@ -42,6 +42,12 @@ pwsh -NoProfile -File .\dev\scripts\Start-SpkRouter.ps1 -Mode Settings
 
 設定はrelease/SpkRouter/spk-settings.jsonへ保存します。認証トークンを含むため共有しないでください。初回は取得停止・両出力OFFで起動します。
 
+
+## 出力方式の隔離試験
+
+`Build-AudioOutput.ps1 -Destination .\target\debug\deps\audio-output` で試験実行ファイルの隣に追加出力を配置します。深い作業パスではMSBuild用に短い場所を `-CacheDirectory` で指定できます。Cargoのテストを別の出力先に作る場合は、その下の `debug/deps/audio-output` を使います。
+
+`cargo test --locked --bin voicemixer-spk output_backend_controls -- --ignored --test-threads=1` で実際の設定欄と表示を検証します。音声は、未使用の検証用仮想ケーブル2本のWindows再生デバイスIDを `SPK_TEST_CABLE_A`・`SPK_TEST_CABLE_B` に、後者に対応するWDM-KS名を `SPK_TEST_WDM_B` に設定してから、同じコマンドの試験名を `output_backends_play` に置き換えます。隔離用の設定と空いているloopbackポートを使い、無音だけを送ります。
 
 ## README撮影用の隔離画面
 

@@ -12,6 +12,11 @@ internal static class Program
         try
         {
             var options = Options.Parse(args);
+            if (options.Stream)
+            {
+                StreamingOutput.Run(options);
+                return 0;
+            }
             var result = options.List
                 ? ListOutputs(options)
                 : Probe(options);
@@ -43,8 +48,15 @@ internal static class Program
         object wdm = new { available = false, reason = "portaudio_path_required" };
         if (options.PortAudioPath != null)
         {
-            using var port = new PortAudioWdm(options.PortAudioPath);
-            wdm = new { available = port.IsAvailable, devices = port.List() };
+            try
+            {
+                using var port = new PortAudioWdm(options.PortAudioPath);
+                wdm = new { available = port.IsAvailable, devices = port.List() };
+            }
+            catch (Exception error)
+            {
+                wdm = new { available = false, reason = error.Message };
+            }
         }
         return new { ok = true, wasapi = endpoints, asio, wdmKs = wdm };
     }
@@ -168,17 +180,18 @@ internal static class Program
 
 internal sealed class UsageException(string message) : Exception(message);
 
-internal sealed record Options(bool List, string Backend, string Device, int? SampleRate,
+internal sealed record Options(bool List, bool Stream, string Backend, string Device, int? SampleRate,
     int Left, int Right, bool Tone, string? PortAudioPath)
 {
     public static Options Parse(string[] args)
     {
-        if (args.Length == 0 || args[0] is not ("list" or "probe"))
+        if (args.Length == 0 || args[0] is not ("list" or "probe" or "stream"))
             throw new UsageException("list [--portaudio <DLL>] または probe <方式> <ID> [--rate <Hz>] [--channels <左> <右>] [--tone] [--portaudio <DLL>] を指定してください。");
         bool list = args[0] == "list";
         if (!list && (args.Length < 3 || string.IsNullOrWhiteSpace(args[2])))
             throw new UsageException("probeには、方式とlistで取得した出力先IDが必要です。");
 
+        bool stream = args[0] == "stream";
         string backend = list ? "" : args[1];
         string device = list ? "" : args[2];
         int? rate = null;
@@ -215,8 +228,8 @@ internal sealed record Options(bool List, string Backend, string Device, int? Sa
             }
         }
 
-        if (backend == "wdm-ks" && (!int.TryParse(device, out int index) || index < 0))
+        if (backend == "wdm-ks" && !stream && (!int.TryParse(device, out int index) || index < 0))
             throw new UsageException("WDM-KSの出力先はlistで取得した番号で指定してください。");
-        return new Options(list, backend, device, rate, left, right, tone, path);
+        return new Options(list, stream, backend, device, rate, left, right, tone, path);
     }
 }
