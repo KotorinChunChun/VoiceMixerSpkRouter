@@ -112,6 +112,14 @@ impl WaitReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputIssue {
+    Duplicate,
+    Preparing,
+    Reconnecting,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Status {
     pub mode: Mode,
@@ -119,6 +127,8 @@ pub struct Status {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_reason: Option<WaitReason>,
+    #[serde(skip)]
+    pub output_issues: [Option<OutputIssue>; 2],
 }
 
 impl Status {
@@ -128,6 +138,7 @@ impl Status {
             phase,
             message: message.into(),
             wait_reason: None,
+            output_issues: [None; 2],
         }
     }
 }

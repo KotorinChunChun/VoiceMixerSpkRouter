@@ -17,9 +17,45 @@ fn input_status(state: &DisplayState, command: Command) -> Option<&'static str> 
     match state.phase {
         Phase::Starting => Some("準備中"),
         Phase::Waiting => Some("待機中"),
+        Phase::Error
+            if state
+                .output_issues
+                .contains(&Some(crate::state::OutputIssue::Unavailable)) =>
+        {
+            Some("転送停止")
+        }
         Phase::Error => Some("エラー"),
         Phase::Stopped | Phase::Exited => Some("無効"),
         Phase::Running => None,
+    }
+}
+
+fn output_status(state: &DisplayState, index: usize, meters: &MeterPaint) -> Option<&'static str> {
+    use crate::state::OutputIssue;
+    if !state.outputs[index] {
+        return Some("出力OFF");
+    }
+    if state.mode == Mode::Stopped || matches!(state.phase, Phase::Stopped | Phase::Exited) {
+        return Some("停止中");
+    }
+    // 全体停止時は、直前の再接続や準備が継続しているように見せない。
+    if state.phase == Phase::Error && state.output_issues[index] != Some(OutputIssue::Unavailable) {
+        return Some("転送停止");
+    }
+    if let Some(reason) = state.output_issues[index] {
+        return Some(match reason {
+            OutputIssue::Duplicate => "重複で休止",
+            OutputIssue::Preparing => "出力準備中",
+            OutputIssue::Reconnecting => "再接続中",
+            OutputIssue::Unavailable => "出力不可",
+        });
+    }
+    match state.phase {
+        Phase::Starting => Some("準備中"),
+        Phase::Waiting => Some("入力待ち"),
+        _ if state.wait_reason.is_some() => Some("入力待ち"),
+        _ if !meters.fresh || !meters.active[index + 1] => Some("測定待ち"),
+        _ => None,
     }
 }
 
@@ -136,22 +172,7 @@ pub(super) unsafe fn draw_overlay(dc: HDC, bounds: RECT, state: &DisplayState) {
                 );
             } else if matches!(command, Command::Output1 | Command::Output2) {
                 let index = command as usize - Command::Output1 as usize;
-                let status = if !state.outputs[index] {
-                    Some("出力OFF")
-                } else if state.mode == Mode::Stopped {
-                    Some("停止中")
-                } else if state.phase == Phase::Error {
-                    Some("エラー")
-                } else if matches!(state.phase, Phase::Starting | Phase::Waiting)
-                    || state.wait_reason.is_some()
-                    || !meters.fresh
-                {
-                    Some("待機中")
-                } else if !meters.active[index + 1] {
-                    Some("無効")
-                } else {
-                    None
-                };
+                let status = output_status(state, index, &meters);
                 draw_meter(
                     dc,
                     RECT {
@@ -187,6 +208,41 @@ pub(super) unsafe fn draw_overlay(dc: HDC, bounds: RECT, state: &DisplayState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_reasons_are_independent_and_do_not_hide_stop_or_off() {
+        use crate::state::OutputIssue::*;
+        let mut settings = Settings::default();
+        settings.mode = Mode::Browser;
+        let mut state = DisplayState::new(&settings, Phase::Running, "", "", false);
+        state.outputs = [true; 2];
+        let mut meters = MeterPaint::default();
+        assert_eq!(output_status(&state, 1, &meters), Some("測定待ち"));
+        meters.fresh = true;
+        meters.active = [true; 3];
+        for (issue, label) in [
+            (Duplicate, "重複で休止"),
+            (Preparing, "出力準備中"),
+            (Reconnecting, "再接続中"),
+            (Unavailable, "出力不可"),
+        ] {
+            state.output_issues[1] = Some(issue);
+            assert_eq!(output_status(&state, 1, &meters), Some(label));
+            assert_eq!(output_status(&state, 0, &meters), None);
+        }
+        state.phase = Phase::Waiting;
+        assert_eq!(output_status(&state, 0, &meters), Some("入力待ち"));
+        assert_eq!(output_status(&state, 1, &meters), Some("出力不可"));
+        state.phase = Phase::Error;
+        state.output_issues[0] = Some(Reconnecting);
+        assert_eq!(input_status(&state, Command::Browser), Some("転送停止"));
+        assert_eq!(output_status(&state, 1, &meters), Some("出力不可"));
+        assert_eq!(output_status(&state, 0, &meters), Some("転送停止"));
+        state.mode = Mode::Stopped;
+        state.outputs[0] = false;
+        assert_eq!(output_status(&state, 0, &meters), Some("出力OFF"));
+        assert_eq!(output_status(&state, 1, &meters), Some("停止中"));
+    }
+
     #[test]
     fn settings_button_is_accented_in_rendered_overlay() {
         use windows::Win32::Graphics::Gdi::{CreateCompatibleBitmap, GetDC, GetPixel, ReleaseDC};

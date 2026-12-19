@@ -44,6 +44,7 @@ pub struct Ui {
     settings: Settings,
     phase: Phase,
     wait_reason: Option<crate::state::WaitReason>,
+    output_issues: [Option<crate::state::OutputIssue>; 2],
     message: String,
     applying: bool,
     operation_error: String,
@@ -62,6 +63,7 @@ impl Ui {
             settings: settings.clone(),
             phase: Phase::Stopped,
             wait_reason: None,
+            output_issues: [None; 2],
             message: String::new(),
             applying: false,
             operation_error: String::new(),
@@ -80,6 +82,7 @@ impl Ui {
         let phase = status.phase;
         let message = &status.message;
         self.wait_reason = status.wait_reason;
+        self.output_issues = status.output_issues;
         self.settings = settings.clone();
         if let Some(editor) = &mut self.editor {
             editor.sync_runtime(settings);
@@ -134,6 +137,7 @@ impl Ui {
             self.editor.is_some(),
         );
         state.wait_reason = self.wait_reason;
+        state.output_issues = self.output_issues;
         if self.overlay.update(&state) {
             self.tray.update_tip(&state.tooltip());
         }

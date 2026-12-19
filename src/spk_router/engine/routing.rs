@@ -176,13 +176,12 @@ pub(crate) fn plan_route(
     })
 }
 
-pub(super) fn resolve_route(settings: &Settings) -> Result<Route, String> {
+pub(super) fn resolve_route(settings: &Settings) -> Result<Route, RouteError> {
     plan_route(
         settings,
         std::env::current_exe().ok().as_deref(),
         endpoint_id,
     )
-    .map_err(|error| error.detail)
 }
 
 pub(super) fn project(settings: &Settings) -> (PersistedConfiguration, NodeId, [NodeId; 2]) {

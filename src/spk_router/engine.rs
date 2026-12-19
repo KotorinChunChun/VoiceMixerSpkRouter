@@ -83,7 +83,7 @@ fn apply_transaction(
         return Ok(match resident.as_mut() {
             Some(active) => active
                 .tick(current)
-                .unwrap_or_else(|error| Status::new(current.mode, Phase::Error, error)),
+                .unwrap_or_else(|error| active.error_status(current.mode, error)),
             None => Status::new(current.mode, Phase::Starting, "準備中"),
         });
     }
@@ -170,7 +170,10 @@ pub fn spawn(
                     Ok(()) => failed = false,
                     Err(error) => {
                         failed = true;
-                        publish(Status::new(settings.mode, Phase::Error, error));
+                        publish(match resident.as_ref() {
+                            Some(active) => active.error_status(settings.mode, error),
+                            None => Status::new(settings.mode, Phase::Error, error),
+                        });
                     }
                 }
             }
@@ -182,11 +185,12 @@ pub fn spawn(
                 match active.tick(&settings) {
                     Ok(status) => publish(status),
                     Err(error) => {
+                        let status = active.error_status(settings.mode, error);
                         active.silence();
                         *shared.lock().unwrap() = None;
                         failed = true;
                         validate_at = Instant::now() + RETRY_INTERVAL;
-                        publish(Status::new(settings.mode, Phase::Error, error));
+                        publish(status);
                     }
                 }
                 if !failed {

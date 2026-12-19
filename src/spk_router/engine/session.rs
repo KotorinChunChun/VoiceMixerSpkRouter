@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     config::{write_json, Mode, Settings},
-    state::{Phase, Status, WaitReason},
+    state::{OutputIssue, Phase, Status, WaitReason},
     telemetry::{Collector, Snapshot},
 };
 use audio_mixer_backend::{
@@ -42,11 +42,31 @@ fn app_running(path: &Path) -> Option<bool> {
 const DEVICE_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const BROWSER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
 
+fn output_issue(
+    enabled: bool,
+    routed: bool,
+    worker: Option<DeviceWorkerState>,
+) -> Option<OutputIssue> {
+    if !enabled {
+        return None;
+    }
+    if !routed {
+        return Some(OutputIssue::Duplicate);
+    }
+    match worker {
+        Some(DeviceWorkerState::Starting) => Some(OutputIssue::Preparing),
+        Some(DeviceWorkerState::Reconnecting) => Some(OutputIssue::Reconnecting),
+        Some(DeviceWorkerState::Stopped) => Some(OutputIssue::Unavailable),
+        _ => None,
+    }
+}
+
 pub(super) struct Resident {
     session: StandaloneSession,
     input: NodeId,
     outputs: [NodeId; 2],
     route: Option<Route>,
+    output_issues: [Option<OutputIssue>; 2],
     browser: BrowserReceiver,
     app_presence: Option<(std::path::PathBuf, Instant, Option<bool>)>,
     meters: Collector,
@@ -66,6 +86,7 @@ impl Resident {
             input,
             outputs,
             route: None,
+            output_issues: [None; 2],
             app_presence: None,
             browser: BrowserReceiver::default(),
             meters: Collector::new(input, outputs),
@@ -97,6 +118,7 @@ impl Resident {
     }
 
     pub(super) fn configure(&mut self, settings: &Settings) -> Result<(), String> {
+        self.output_issues = [None; 2];
         let result = self.configure_inner(settings);
         if result.is_err() {
             self.silence();
@@ -105,7 +127,17 @@ impl Resident {
     }
 
     fn configure_inner(&mut self, settings: &Settings) -> Result<(), String> {
-        let desired = resolve_route(settings)?;
+        let desired = resolve_route(settings).map_err(|error| {
+            if error.code == "device_unavailable" {
+                if let Some(i) = super::routing::OUTPUT_FIELDS
+                    .iter()
+                    .position(|&field| field == error.field)
+                {
+                    self.output_issues[i] = Some(OutputIssue::Unavailable);
+                }
+            }
+            error.detail
+        })?;
         self.configure_browser(settings)?;
         self.apply_route(desired)
     }
@@ -175,10 +207,10 @@ impl Resident {
             .map_err(|error| error.to_string())?;
         for (index, id) in self.outputs.into_iter().enumerate() {
             if desired.outputs[index].is_some() && !backend.nodes.is_active(id) {
-                backend
-                    .nodes
-                    .start_node(id)
-                    .map_err(|error| error.to_string())?;
+                backend.nodes.start_node(id).map_err(|error| {
+                    self.output_issues[index] = Some(OutputIssue::Unavailable);
+                    error.to_string()
+                })?;
             }
         }
         if desired.input.is_some() && !backend.nodes.is_active(self.input) {
@@ -192,7 +224,19 @@ impl Resident {
         backend
             .nodes
             .wait_for_device_workers(DEVICE_READY_TIMEOUT)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                for (index, id) in self.outputs.into_iter().enumerate() {
+                    if desired.outputs[index].is_some()
+                        && backend
+                            .nodes
+                            .device_worker_status(id)
+                            .is_some_and(|worker| worker.state != DeviceWorkerState::Running)
+                    {
+                        self.output_issues[index] = Some(OutputIssue::Unavailable);
+                    }
+                }
+                error.to_string()
+            })?;
         if source_changed {
             let mut graph = backend.controller.snapshot();
             configure_graph(&mut graph, self.input, self.outputs, &desired);
@@ -209,7 +253,14 @@ impl Resident {
         Ok(())
     }
 
+    pub(super) fn error_status(&self, mode: Mode, error: String) -> Status {
+        let mut status = Status::new(mode, Phase::Error, error);
+        status.output_issues = self.output_issues;
+        status
+    }
+
     pub(super) fn tick(&mut self, settings: &Settings) -> Result<Status, String> {
+        self.output_issues = [None; 2];
         let meters = &mut self.meters;
         self.session
             .tick_with_runtime_event_policy(|event| {
@@ -233,7 +284,17 @@ impl Resident {
         let backend = self.session.backend();
         let mut output_errors = Vec::new();
         for (index, id) in self.outputs.into_iter().chain([self.input]).enumerate() {
-            if let Some(worker) = backend.nodes.device_worker_status(id) {
+            let worker = backend.nodes.device_worker_status(id);
+            if index < 2 {
+                if let Some(route) = self.route.as_ref().filter(|route| route.input.is_some()) {
+                    self.output_issues[index] = output_issue(
+                        settings.outputs[index].enabled,
+                        route.outputs[index].is_some(),
+                        worker.as_ref().map(|w| w.state),
+                    );
+                }
+            }
+            if let Some(worker) = worker {
                 if worker.state != DeviceWorkerState::Running {
                     if index < 2
                         && self
@@ -249,6 +310,10 @@ impl Resident {
                                 .unwrap_or_else(|| "再接続を待っています".into())
                         ));
                         continue;
+                    }
+                    // 共有出力の異常時は全体を停止するため、再接続中とは表示しない。
+                    if index < 2 {
+                        self.output_issues[index] = Some(OutputIssue::Unavailable);
                     }
                     return Err(format!(
                         "音声デバイスが切断されました: {}",
@@ -340,6 +405,7 @@ impl Resident {
             )
         };
         status.wait_reason = reason;
+        status.output_issues = self.output_issues;
         if let Some(reason) = reason {
             status.message = reason.detail().into();
         }
@@ -394,6 +460,29 @@ impl Drop for Resident {
 #[cfg(all(test, feature = "edge-websocket"))]
 mod meter_tests {
     use super::*;
+
+    #[test]
+    fn output_issue_uses_the_applied_route_and_worker_state() {
+        use DeviceWorkerState::*;
+        assert_eq!(output_issue(false, false, None), None);
+        assert_eq!(
+            output_issue(true, false, None),
+            Some(OutputIssue::Duplicate)
+        );
+        assert_eq!(
+            output_issue(true, true, Some(Starting)),
+            Some(OutputIssue::Preparing)
+        );
+        assert_eq!(
+            output_issue(true, true, Some(Reconnecting)),
+            Some(OutputIssue::Reconnecting)
+        );
+        assert_eq!(
+            output_issue(true, true, Some(Stopped)),
+            Some(OutputIssue::Unavailable)
+        );
+        assert_eq!(output_issue(true, true, Some(Running)), None);
+    }
 
     #[test]
     fn browser_pcm_moves_input_meter_with_outputs_off_and_stop_releases_capture() {
