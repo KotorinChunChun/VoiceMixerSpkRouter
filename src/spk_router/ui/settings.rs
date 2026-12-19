@@ -26,6 +26,18 @@ use windows::{
 const TOKEN_EDIT: i32 = 332;
 const TOKEN_SHOW: i32 = 356;
 const TOKEN_COPY: i32 = 357;
+const TAB_NAMES: [&str; 2] = ["基本設定", "キー設定"];
+
+fn mark_label(label: HWND, changed: bool) {
+    let caption = text(label);
+    if changed != caption.ends_with('＊') {
+        if changed {
+            set_text(label, &format!("{caption}＊"));
+        } else {
+            set_text(label, caption.trim_end_matches('＊'));
+        }
+    }
+}
 
 fn set_token_mask(owner: HWND, masked: bool) {
     unsafe {
@@ -188,6 +200,18 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
         WM_COMMAND => {
             let id = w.0 & 0xffff;
             let notification = w.0 >> 16;
+            // 通知が続いてもメッセージ処理後に一度だけ再比較する。
+            if [
+                BN_CLICKED as usize,
+                CBN_SELCHANGE as usize,
+                EN_CHANGE as usize,
+            ]
+            .contains(&notification)
+            {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                }
+            }
             if notification == 0 {
                 if id == TOKEN_SHOW as usize {
                     if let Ok(edit) = unsafe { GetDlgItem(Some(hwnd), TOKEN_EDIT) } {
@@ -367,6 +391,9 @@ fn combo_items(hwnd: HWND, values: impl IntoIterator<Item = String>, index: usiz
 }
 pub(super) struct SettingsWindow {
     hwnd: HWND,
+    basic_labels: [HWND; 5],
+    key_labels: [HWND; HOTKEY_COUNT],
+    marked_tabs: Cell<[bool; 2]>,
     font: HFONT,
     base: Settings,
     keys: [[HWND; 7]; HOTKEY_COUNT],
@@ -439,6 +466,9 @@ impl SettingsWindow {
             .map_err(|e| e.to_string())?;
             let mut s = Self {
                 hwnd,
+                basic_labels: [HWND::default(); 5],
+                key_labels: [HWND::default(); HOTKEY_COUNT],
+                marked_tabs: Cell::new([false; 2]),
                 font: font(16),
                 base: settings.clone(),
                 keys: [[HWND::default(); 7]; HOTKEY_COUNT],
@@ -503,7 +533,7 @@ impl SettingsWindow {
                 476,
             )?;
             SendMessageW(s.tab, TCM_SETITEMSIZE, None, Some(LPARAM((32 << 16) | 145)));
-            for (index, name) in ["基本設定", "キー設定"].iter().enumerate() {
+            for (index, name) in TAB_NAMES.iter().enumerate() {
                 let mut name = wide(name);
                 let item = TCITEMW {
                     mask: TCIF_TEXT,
@@ -522,7 +552,7 @@ impl SettingsWindow {
                 }
             }
             s.building_page.set(0);
-            s.label("オーバーレイ表示", 20, 59, 165)?;
+            s.basic_labels[0] = s.label("オーバーレイ表示", 20, 59, 165)?;
             s.overlay = s.combo(333, 190, 56, 622)?;
             combo_items(
                 s.overlay,
@@ -533,7 +563,7 @@ impl SettingsWindow {
                     OverlayMode::Always => 2,
                 },
             );
-            s.label("ログイン時のモード", 20, 97, 165)?;
+            s.basic_labels[1] = s.label("ログイン時のモード", 20, 97, 165)?;
             s.startup = s.combo(335, 190, 94, 622)?;
             combo_items(
                 s.startup,
@@ -633,11 +663,11 @@ impl SettingsWindow {
                 28,
             )?;
             s.building_input.set(2);
-            s.label("ポート", 20, 327, 76)?;
+            s.basic_labels[2] = s.label("ポート", 20, 327, 76)?;
             s.port = s.edit(&settings.browser_port.to_string(), 330, 96, 324, 82)?;
-            s.label("ストリームキー", 202, 327, 120)?;
+            s.basic_labels[3] = s.label("ストリームキー", 190, 327, 136)?;
             s.stream = s.edit(&settings.browser_stream_key, 331, 330, 324, 482)?;
-            s.label("認証トークン", 20, 365, 112)?;
+            s.basic_labels[4] = s.label("認証トークン", 20, 365, 118)?;
             s.token = s.control(
                 "EDIT",
                 &settings.browser_token,
@@ -769,6 +799,7 @@ impl SettingsWindow {
             s.refresh()?;
             s.input_selection_changed();
             s.set_page(0);
+            s.refresh_marks();
             Ok(s)
         }
     }
@@ -788,7 +819,7 @@ impl SettingsWindow {
         self.control("STATIC", "", SEPARATOR_STYLE, 351, 20, 174, 792, 2)?;
         self.label("入力", 20, 188, 180)?;
         for (index, y) in [(5, 96), (4, 132), (0, 216), (1, 252), (2, 288), (3, 324)] {
-            self.label(HOTKEY_LABELS[index], 20, y, 184)?;
+            self.key_labels[index] = self.label(HOTKEY_LABELS[index], 20, y, 184)?;
             let key = &settings.hotkeys[index];
             let mut row = [HWND::default(); 7];
             // IDと保存配列は従来の意味を維持し、作成順と座標を表示順にする。
@@ -905,6 +936,7 @@ impl SettingsWindow {
             }
             self.output_backend_changed();
         }
+        self.refresh_marks();
     }
     pub(super) fn key_selection_changed(&self) {
         for (index, row) in self.keys.iter().enumerate() {
@@ -938,6 +970,7 @@ impl SettingsWindow {
             check(row[0], key.enabled);
         }
         self.input_selection_changed();
+        self.refresh_marks();
         self.message("適用しました");
     }
     fn overlay_mode(&self) -> OverlayMode {
@@ -960,8 +993,12 @@ impl SettingsWindow {
                 SendMessageW(self.overlay, CB_SETCURSEL, Some(WPARAM(index)), None);
             }
         }
+        let overlay_changed = self.base.overlay_mode != settings.overlay_mode;
         self.base.mode = settings.mode;
         self.base.overlay_mode = settings.overlay_mode;
+        if overlay_changed {
+            self.refresh_marks();
+        }
     }
     fn control(
         &self,
@@ -1015,9 +1052,8 @@ impl SettingsWindow {
             Ok(hwnd)
         }
     }
-    fn label(&self, value: &str, x: i32, y: i32, width: i32) -> Result<(), String> {
+    fn label(&self, value: &str, x: i32, y: i32, width: i32) -> Result<HWND, String> {
         self.control("STATIC", value, 0, 0, x, y, width, 24)
-            .map(|_| ())
     }
     fn combo(&self, id: usize, x: i32, y: i32, width: i32) -> Result<HWND, String> {
         self.control(
@@ -1172,6 +1208,9 @@ impl SettingsWindow {
     }
 
     pub(super) fn preview_routes(&self) {
+        if unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } != 0 {
+            self.refresh_marks();
+        }
         self.preview_routes_with(crate::engine::routing::endpoint_id);
     }
     fn preview_routes_with(&self, resolve: impl Fn(&str) -> Result<String, String>) {
@@ -1269,33 +1308,165 @@ impl SettingsWindow {
             self.refresh_message();
         }
     }
+    fn hotkey(&self, index: usize) -> Hotkey {
+        let row = &self.keys[index];
+        let key = text(row[5]);
+        let (shift, shift_side) = read_modifier(row[1]);
+        let (ctrl, ctrl_side) = read_modifier(row[2]);
+        let (win, win_side) = read_modifier(row[3]);
+        let (alt, alt_side) = read_modifier(row[4]);
+        Hotkey {
+            enabled: checked(row[0]) && key != "なし",
+            shift,
+            shift_side,
+            ctrl,
+            ctrl_side,
+            win,
+            win_side,
+            alt,
+            alt_side,
+            key: if key == "なし" { "None".into() } else { key },
+            mode: if selected(row[6]) == 1 {
+                KeyMode::Override
+            } else {
+                KeyMode::Coexist
+            },
+        }
+    }
+
+    fn read_selection(&self, row: usize) -> Result<crate::config::OutputSelection, String> {
+        let mut selection = crate::config::OutputSelection {
+            backend: self.selected_backend(row),
+            ..Default::default()
+        };
+        if !selection.backend.windows_endpoint() {
+            let (values, combo) = match selection.backend {
+                OutputBackend::Asio => (&self.asio_values[row], self.asio_devices[row]),
+                _ => (&self.wdm_values[row], self.wdm_devices[row]),
+            };
+            selection.device = values.get(selected(combo)).cloned().unwrap_or_default();
+        }
+        if selection.backend == OutputBackend::Asio {
+            let [left, right] = self.asio_channels[row].map(text);
+            selection.channels = [
+                left.trim()
+                    .parse()
+                    .map_err(|_| "ASIO左チャンネルの番号を確認してください")?,
+                right
+                    .trim()
+                    .parse()
+                    .map_err(|_| "ASIO右チャンネルの番号を確認してください")?,
+            ];
+        }
+        Ok(selection)
+    }
+
+    fn startup_mode(&self) -> Option<Mode> {
+        match selected(self.startup) {
+            1 => Some(Mode::Device),
+            2 => Some(Mode::Application),
+            3 => Some(Mode::Browser),
+            4 => Some(Mode::Stopped),
+            _ => None,
+        }
+    }
+
+    fn refresh_marks(&self) {
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+        }
+        let saved = &self.base;
+        let browser = checked(self.inputs[2]);
+        let fields = [
+            self.overlay_mode() != saved.overlay_mode,
+            self.startup_mode() != saved.startup_mode,
+            browser && text(self.port).trim().parse::<u16>().ok() != Some(saved.browser_port),
+            browser && text(self.stream).trim() != saved.browser_stream_key,
+            browser && text(self.token).trim() != saved.browser_token,
+        ];
+        for (label, dirty) in self.basic_labels.into_iter().zip(fields) {
+            mark_label(label, dirty);
+        }
+        let mut basic = fields.contains(&true);
+        // 再読込で表示名や並びが変わっても保存対象のIDが同じなら変更扱いにしない。
+        let device_changed = |i: usize, id: &str| {
+            self.device_values[i]
+                .get(selected(self.devices[i]))
+                .is_none_or(|v| v.0 != id)
+        };
+        for (i, label) in self.inputs.into_iter().enumerate() {
+            let changed = checked(label) != saved.input_enabled[i]
+                || match i {
+                    0 => device_changed(0, &saved.device_id),
+                    1 => self
+                        .app_values
+                        .get(selected(self.app))
+                        .is_none_or(|v| v.0 != saved.application_path),
+                    _ => false,
+                };
+            mark_label(label, changed);
+            basic |= changed;
+        }
+        for (i, output) in saved.outputs.iter().enumerate() {
+            let changed = checked(self.outputs[i]) != output.enabled
+                || text(self.labels[i]).trim() != saved.output_labels[i]
+                || device_changed(i + 1, &output.endpoint_id)
+                || self.read_selection(i).as_ref().ok() != Some(&output.selection);
+            // 出力番号の「!」「△」は経路警告専用に残す。
+            mark_label(self.outputs[i], changed);
+            basic |= changed;
+        }
+        let mut keys = false;
+        for (i, key) in saved.hotkeys.iter().enumerate() {
+            // 「不要」の修飾キーは保存済みの左右情報があっても表示上は同じ。
+            let mut current = self.hotkey(i);
+            if !current.shift {
+                current.shift_side = key.shift_side;
+            }
+            if !current.ctrl {
+                current.ctrl_side = key.ctrl_side;
+            }
+            if !current.win {
+                current.win_side = key.win_side;
+            }
+            if !current.alt {
+                current.alt_side = key.alt_side;
+            }
+            let changed = current != *key || checked(self.keys[i][0]) != key.is_assigned();
+            mark_label(self.key_labels[i], changed);
+            keys |= changed;
+        }
+        let tabs = [basic, keys];
+        let previous = self.marked_tabs.replace(tabs);
+        for (i, changed) in tabs.into_iter().enumerate() {
+            if previous[i] == changed {
+                continue;
+            }
+            let mut name = wide(&format!(
+                "{}{}",
+                TAB_NAMES[i],
+                if changed { "＊" } else { "" }
+            ));
+            let item = TCITEMW {
+                mask: TCIF_TEXT,
+                pszText: PWSTR(name.as_mut_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.tab,
+                    TCM_SETITEMW,
+                    Some(WPARAM(i)),
+                    Some(LPARAM(&item as *const _ as isize)),
+                );
+            }
+        }
+    }
+
     pub(super) fn read(&self) -> Result<Settings, String> {
         let mut settings = self.base.clone();
         settings.input_enabled = self.inputs.map(checked);
-        for (index, row) in self.keys.iter().enumerate() {
-            let key = text(row[5]);
-            let (shift, shift_side) = read_modifier(row[1]);
-            let (ctrl, ctrl_side) = read_modifier(row[2]);
-            let (win, win_side) = read_modifier(row[3]);
-            let (alt, alt_side) = read_modifier(row[4]);
-            settings.hotkeys[index] = Hotkey {
-                enabled: checked(row[0]) && key != "なし",
-                shift,
-                shift_side,
-                ctrl,
-                ctrl_side,
-                win,
-                win_side,
-                alt,
-                alt_side,
-                key: if key == "なし" { "None".into() } else { key },
-                mode: if selected(row[6]) == 1 {
-                    KeyMode::Override
-                } else {
-                    KeyMode::Coexist
-                },
-            };
-        }
+        settings.hotkeys = std::array::from_fn(|i| self.hotkey(i));
         for i in 0..3 {
             let (id, name) = self.device_values[i]
                 .get(selected(self.devices[i]))
@@ -1312,29 +1483,7 @@ impl SettingsWindow {
                 let row = i - 1;
                 let output = &mut settings.outputs[row];
                 output.enabled = checked(self.outputs[row]);
-                output.selection.backend = self.selected_backend(row);
-                output.selection.device.clear();
-                output.selection.channels = [1, 2];
-                if !output.selection.backend.windows_endpoint() {
-                    let (values, combo) = match output.selection.backend {
-                        OutputBackend::Asio => (&self.asio_values[row], self.asio_devices[row]),
-                        _ => (&self.wdm_values[row], self.wdm_devices[row]),
-                    };
-                    output.selection.device =
-                        values.get(selected(combo)).cloned().unwrap_or_default();
-                }
-                if output.selection.backend == OutputBackend::Asio {
-                    let [left, right] = self.asio_channels[row].map(text);
-                    output.selection.channels = [
-                        left.trim()
-                            .parse()
-                            .map_err(|_| "ASIO左チャンネルの番号を確認してください")?,
-                        right
-                            .trim()
-                            .parse()
-                            .map_err(|_| "ASIO右チャンネルの番号を確認してください")?,
-                    ];
-                }
+                output.selection = self.read_selection(row)?;
             }
         }
         settings.application_path = self
@@ -1351,13 +1500,7 @@ impl SettingsWindow {
             settings.browser_stream_key = text(self.stream).trim().to_owned();
         }
         settings.overlay_mode = self.overlay_mode();
-        settings.startup_mode = match selected(self.startup) {
-            1 => Some(Mode::Device),
-            2 => Some(Mode::Application),
-            3 => Some(Mode::Browser),
-            4 => Some(Mode::Stopped),
-            _ => None,
-        };
+        settings.startup_mode = self.startup_mode();
         settings.output_labels = self.labels.map(|label| text(label).trim().to_owned());
         settings.validate()?;
         Ok(settings)
@@ -1542,7 +1685,9 @@ impl SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{checked, OutputBackend, SettingsWindow, HOTKEY_BASE, SETTINGS_HEIGHT, SETTINGS_WIDTH};
+    use super::{
+        checked, OutputBackend, SettingsWindow, HOTKEY_BASE, SETTINGS_HEIGHT, SETTINGS_WIDTH,
+    };
     use crate::{
         config::Settings,
         key_binding::{key_choices, Hotkey, HOTKEY_COUNT},
@@ -1662,6 +1807,7 @@ mod tests {
             |combo, index| unsafe { SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None) };
         assert_eq!(window.selected_backend(0), OutputBackend::Wasapi);
         assert_eq!(window.selected_backend(1), OutputBackend::WdmKs);
+        assert_eq!(tab_caption(&window, 0), "基本設定");
         assert_eq!(
             window.read().unwrap().outputs[1].selection,
             saved.outputs[1].selection
@@ -1692,6 +1838,9 @@ mod tests {
         }
         set_text(window.asio_channels[0][0], "3");
         set_text(window.asio_channels[0][1], "4");
+        window.preview_routes();
+        assert_eq!(text(window.outputs[0]), "有効＊");
+        assert_eq!(text(window.outputs[1]), "有効");
         check(window.outputs[0], true);
         let draft = window.read().unwrap();
         assert!(draft.outputs[0].enabled);
@@ -1700,6 +1849,12 @@ mod tests {
         assert_eq!(draft.outputs[0].selection.channels, [3, 4]);
         assert_eq!(draft.outputs[1], saved.outputs[1]);
         assert_eq!(draft.output_labels, saved.output_labels);
+        window.applied(&draft);
+        assert_eq!(tab_caption(&window, 0), "基本設定");
+        set_text(window.asio_channels[0][1], "");
+        window.preview_routes();
+        assert!(window.read().is_err());
+        assert_eq!(tab_caption(&window, 0), "基本設定＊");
     }
 
     fn select_key(window: &SettingsWindow, row: usize, key: &str) {
@@ -1718,6 +1873,115 @@ mod tests {
         }
         assert_eq!(drain(), [(Command::KeyChanged, false)]);
         window.key_selection_changed();
+    }
+
+    fn tab_caption(window: &SettingsWindow, page: usize) -> String {
+        use windows::Win32::UI::Controls::*;
+        let mut buffer = [0u16; 32];
+        let mut item = TCITEMW {
+            mask: TCIF_TEXT,
+            pszText: windows::core::PWSTR(buffer.as_mut_ptr()),
+            cchTextMax: buffer.len() as i32,
+            ..Default::default()
+        };
+        unsafe {
+            assert_ne!(
+                SendMessageW(
+                    window.tab,
+                    TCM_GETITEMW,
+                    Some(WPARAM(page)),
+                    Some(LPARAM(&mut item as *mut _ as isize))
+                )
+                .0,
+                0
+            );
+        }
+        String::from_utf16_lossy(&buffer[..buffer.iter().position(|&v| v == 0).unwrap()])
+    }
+
+    #[test]
+    #[ignore = "隔離したWin32設定窓で編集中の印と保存結果を確認"]
+    fn pending_marks_follow_edits_errors_and_success_without_changing_the_draft() {
+        use super::*;
+        let mut saved = Settings::defaults_with_token("fixture-only".into());
+        saved.hotkeys[0].ctrl_side = ModifierSide::Left;
+        let mut window = SettingsWindow::new(&saved, HICON::default(), "").unwrap();
+        // 実際のフォントで印が収まることを測る。チェックボックスの左端は記号用。
+        unsafe {
+            let dc = GetDC(Some(window.hwnd));
+            let previous = SelectObject(dc, window.font.into());
+            for label in window
+                .basic_labels
+                .into_iter()
+                .chain(window.key_labels)
+                .chain(window.inputs)
+                .chain(window.outputs)
+            {
+                let caption = format!("{}＊", text(label));
+                let mut extent = windows::Win32::Foundation::SIZE::default();
+                assert!(GetTextExtentPoint32W(
+                    dc,
+                    &caption.encode_utf16().collect::<Vec<_>>(),
+                    &mut extent
+                )
+                .as_bool());
+                let rect = client_rect(window.hwnd, label);
+                let reserve = if window.inputs.contains(&label) || window.outputs.contains(&label) {
+                    18
+                } else {
+                    0
+                };
+                assert!(
+                    extent.cx + reserve <= rect.right - rect.left,
+                    "{caption} の印が表示幅を超過"
+                );
+            }
+            SelectObject(dc, previous);
+            ReleaseDC(Some(window.hwnd), dc);
+        }
+        assert_eq!(tab_caption(&window, 0), "基本設定");
+        assert_eq!(tab_caption(&window, 1), "キー設定");
+        set_text(window.labels[1], "配信");
+        window.preview_routes();
+        assert_eq!(text(window.outputs[1]), "有効＊");
+        assert_eq!(text(window.outputs[0]), "有効");
+        assert_eq!(tab_caption(&window, 0), "基本設定＊");
+        set_text(window.labels[1], &saved.output_labels[1]);
+        window.preview_routes();
+        assert_eq!(tab_caption(&window, 0), "基本設定");
+        set_text(window.port, "0");
+        window.preview_routes();
+        assert!(window.read().is_err());
+        window.message("適用失敗");
+        assert_eq!(text(window.basic_labels[2]), "ポート＊");
+        window.set_page(1);
+        select_key(&window, 0, "F12");
+        window.preview_routes();
+        assert_eq!(tab_caption(&window, 1), "キー設定＊");
+        assert!(text(window.key_labels[0]).ends_with('＊'));
+        assert_eq!(tab_caption(&window, 0), "基本設定＊");
+        window.reset_page();
+        assert_eq!(tab_caption(&window, 1), "キー設定");
+        assert_eq!(text(window.port), "0");
+        window.set_page(0);
+        set_text(window.port, &saved.browser_port.to_string());
+        set_text(window.token, "fixture-edited");
+        window.preview_routes();
+        assert_eq!(text(window.basic_labels[4]), "認証トークン＊");
+        let mut runtime = saved.clone();
+        runtime.overlay_mode = OverlayMode::Brief;
+        window.sync_runtime(&runtime);
+        assert!(!text(window.basic_labels[0]).ends_with('＊'));
+        let next = window.read().unwrap();
+        assert_eq!(next.overlay_mode, OverlayMode::Brief);
+        assert!(next.browser_token == "fixture-edited");
+        window.set_applying(true);
+        window.set_applying(false);
+        assert_eq!(tab_caption(&window, 0), "基本設定＊");
+        window.applied(&next);
+        assert_eq!(tab_caption(&window, 0), "基本設定");
+        assert_eq!(text(window.basic_labels[4]), "認証トークン");
+        assert!(window.read().unwrap() == next);
     }
 
     fn client_rect(window: HWND, child: HWND) -> RECT {
