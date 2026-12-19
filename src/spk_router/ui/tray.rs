@@ -106,10 +106,43 @@ fn create_icon(mode: Mode) -> Result<HICON, String> {
     }
 }
 
+fn output_menu_label(settings: &Settings, index: usize) -> String {
+    let number = format!("出力{}", index + 1);
+    let label = &settings.output_labels[index];
+    let state = if settings.outputs[index].enabled {
+        "ON"
+    } else {
+        "OFF"
+    };
+    if label == &number {
+        return format!("{number} {state}");
+    }
+    // Win32のメニューで用途名の & をアクセスキーにしない。
+    let name = label.replace('&', "&&");
+    format!("{number}　{name}　{state}")
+}
+
 #[cfg(test)]
 mod icon_tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::*;
+
+    #[test]
+    fn output_menu_keeps_numbers_names_and_current_state() {
+        let mut s = Settings::default();
+        assert_eq!(output_menu_label(&s, 0), "出力1 OFF");
+        s.output_labels = ["配信&録音".into(), "配信&録音".into()];
+        s.outputs[0].enabled = true;
+        assert_eq!(output_menu_label(&s, 0), "出力1　配信&&録音　ON");
+        assert_eq!(output_menu_label(&s, 1), "出力2　配信&&録音　OFF");
+        s.output_labels[1] = "長".repeat(24);
+        s.outputs[1].enabled = true;
+        assert_eq!(
+            output_menu_label(&s, 1),
+            format!("出力2　{}　ON", "長".repeat(24))
+        );
+        assert_eq!(s.output_labels[0], "配信&録音");
+    }
 
     #[test]
     fn stopped_icon_renders_an_upright_s_on_orange_at_tray_and_window_sizes() {
@@ -315,26 +348,12 @@ impl Tray {
                 ),
                 (
                     Command::Output1,
-                    format!(
-                        "出力1 {}",
-                        if settings.outputs[0].enabled {
-                            "ON"
-                        } else {
-                            "OFF"
-                        }
-                    ),
+                    output_menu_label(settings, 0),
                     settings.outputs[0].enabled,
                 ),
                 (
                     Command::Output2,
-                    format!(
-                        "出力2 {}",
-                        if settings.outputs[1].enabled {
-                            "ON"
-                        } else {
-                            "OFF"
-                        }
-                    ),
+                    output_menu_label(settings, 1),
                     settings.outputs[1].enabled,
                 ),
                 (Command::Show, "設定".into(), false),
