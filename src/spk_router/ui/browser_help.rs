@@ -15,10 +15,14 @@ fn guide_path() -> Result<PathBuf, String> {
     let deployed = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.join("browser-capture.html")));
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/spk-browser-capture.html");
+    // 配布EXEにはビルドしたPCの作業パスを埋め込まない。
+    #[cfg(debug_assertions)]
+    let source = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/spk-browser-capture.html"));
+    #[cfg(not(debug_assertions))]
+    let source: Option<PathBuf> = None;
     deployed
         .into_iter()
-        .chain([source])
+        .chain(source)
         .find(|p| p.is_file())
         .ok_or_else(|| "ブラウザ音声キャプチャの案内が見つかりません。再配備してください。".into())
 }

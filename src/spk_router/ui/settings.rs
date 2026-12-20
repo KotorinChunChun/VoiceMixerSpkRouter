@@ -144,8 +144,8 @@ fn clipboard_write_impl(owner: HWND, value: &[u16], require_empty: bool) -> bool
 
 const SETTINGS_CLASS: &str = "VoiceMixerSpkSettingsV1";
 const SETTINGS_WIDTH: i32 = 840;
-const SETTINGS_HEIGHT: i32 = 580;
-const CONTENT_OFFSET: i32 = 40;
+const SETTINGS_HEIGHT: i32 = 612;
+const CONTENT_OFFSET: i32 = 72;
 const HOTKEY_BASE: usize = 1000;
 const APPLICATION_CONTROL: usize = 302;
 const BACKEND_CONTROL: usize = 365;
@@ -757,7 +757,7 @@ impl SettingsWindow {
                 BS_OWNERDRAW as u32,
                 REPOSITORY_LINK,
                 20,
-                536,
+                CONTENT_OFFSET + 496,
                 300,
                 32,
             )?;
@@ -774,7 +774,8 @@ impl SettingsWindow {
                 166,
                 32,
             )?;
-            s.message = s.control("STATIC", warning, 0, 334, 20, 494, 792, 34)?;
+            // 経路の予告が折り返しても適用結果の行を残す。
+            s.message = s.control("STATIC", warning, 0, 334, 20, 494, 792, 66)?;
             s.control(
                 "BUTTON",
                 "適用",
@@ -1083,7 +1084,7 @@ impl SettingsWindow {
         } else if operation.is_empty() {
             route.clone()
         } else {
-            format!("{route}\n{operation}")
+            format!("{operation}\n{route}")
         };
         set_text(self.message, &value);
     }

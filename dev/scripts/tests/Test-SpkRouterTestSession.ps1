@@ -94,7 +94,7 @@ function Stop-Owned($Child) {
     if ($Child.Process.HasExited) { return }
     $actual = Get-Process -Id $Child.Pid -ErrorAction SilentlyContinue
     if ($actual -and $actual.StartTime -eq $Child.Started -and $actual.Path -eq $exe) {
-        $Child.Process.Kill()
+        $Child.Process.StandardInput.Close()
         if (-not $Child.Process.WaitForExit(5000)) { throw '試験用プロセスが終了しません。' }
     }
 }
@@ -196,8 +196,11 @@ try {
     $null = Invoke-Request $a 'shutdown'
     Check ($a.Process.WaitForExit(5000) -and $a.Process.ExitCode -eq 0 -and -not (Test-Path -LiteralPath (Session-Path $a))) 'shutdownで対象子だけ終了し試験領域を回収'
     $crash = Start-Session
-    Stop-Owned $crash
-    Check ($crash.Process.HasExited -and (Invoke-Request $b 'status').revision -eq 0) '所有する試験子の異常終了が他方に波及しない'
+    # 応答先の切断で試験子自身に異常終了させ、他方への影響を検査する。
+    $crash.Process.StandardOutput.Close()
+    $crash.Process.StandardInput.WriteLine('{"schemaVersion":1,"requestId":"broken","command":"status"}')
+    $crash.Process.StandardInput.Flush()
+    Check ($crash.Process.WaitForExit(15000) -and $crash.Process.ExitCode -ne 0 -and (Invoke-Request $b 'status').revision -eq 0) '応答先を失った試験子の異常終了が他方に波及しない'
     $b.Process.StandardInput.Close()
     Check ($b.Process.WaitForExit(5000) -and $b.Process.ExitCode -eq 0 -and -not (Test-Path -LiteralPath (Session-Path $b))) 'EOFでも試験領域を回収'
     $bad = New-Child @('--test-session','--config',$config,'--stop')

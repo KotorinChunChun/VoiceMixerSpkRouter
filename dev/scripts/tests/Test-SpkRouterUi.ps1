@@ -46,7 +46,7 @@ function Assert-Case([bool]$Value, [string]$Message) { if (-not $Value) { throw 
 function Pass([string]$Name) { $script:passed++; Write-Host "成功 $script:passed`: $Name" }
 function Invoke-Cli([string[]]$Operation) {
     $process = Start-Process -FilePath $Executable -ArgumentList (@('--config', ('"' + $config + '"')) + $Operation) -WindowStyle Hidden -PassThru
-    try { if (-not $process.WaitForExit(15000)) { $process.Kill(); throw '専用CLIが終了しませんでした。' }; Assert-Case ($process.ExitCode -eq 0) '専用CLIが失敗しました。' } finally { $process.Dispose() }
+    try { if (-not $process.WaitForExit(15000)) { throw '専用CLIが終了しませんでした。' }; Assert-Case ($process.ExitCode -eq 0) '専用CLIが失敗しました。' } finally { $process.Dispose() }
 }
 function Wait-Test([scriptblock]$Condition, [string]$Message) {
     $deadline = [DateTime]::UtcNow.AddSeconds(12)
@@ -300,6 +300,6 @@ try {
 } finally {
     if ($lock) { $lock.Dispose() }
     if ($occupied) { $occupied.Stop() }
-    try { Stop-Resident } catch { if ($script:resident -and -not $script:resident.HasExited) { $script:resident.Kill() } }
+    Stop-Resident
 }
 Write-Host "SpkRouter UI実EXE検証: $script:passed 件成功。証跡: $run"

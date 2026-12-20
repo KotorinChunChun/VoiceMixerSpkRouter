@@ -643,12 +643,25 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    #[ignore = "指定した仮想ケーブルだけに隔離した無音を流す試験"]
+    #[ignore = "指定した仮想ケーブルだけに小音量の合成音を流す試験"]
     fn output_backends_play_and_rollback_on_isolated_virtual_cables() {
         use crate::config::{OutputBackend, OutputSelection};
         let cable_a = std::env::var("SPK_TEST_CABLE_A").unwrap();
         let cable_b = std::env::var("SPK_TEST_CABLE_B").unwrap();
         let wdm_b = std::env::var("SPK_TEST_WDM_B").unwrap();
+        assert_ne!(cable_a, cable_b);
+        // VB-CABLE B は WDM-KS 上では Point B と表示される構成もある。
+        assert!(
+            wdm_b.to_ascii_lowercase().contains("cable") || wdm_b == "Output (VB-Audio Point B)"
+        );
+        assert!(cable_a.starts_with("{0.0.0.") && cable_b.starts_with("{0.0.0."));
+        let tone: Vec<u8> = (0..480)
+            .flat_map(|i| {
+                let value = (std::f32::consts::TAU * i as f32 / 48.0).sin() * 0.01;
+                [value, value]
+            })
+            .flat_map(f32::to_le_bytes)
+            .collect();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
         let free_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -694,18 +707,35 @@ mod tests {
                 ..OutputSelection::default()
             };
             apply(&mut resident, &mut current, next).unwrap();
-            for _ in 0..20 {
+            let mut seen = [false; 3];
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !seen.iter().all(|v| *v) && Instant::now() < deadline {
                 backend
                     .edge
-                    .push_pcm_f32le(&current.browser_stream_key, &[0; 3840])
+                    .push_pcm_f32le(&current.browser_stream_key, &tone)
                     .unwrap();
                 std::thread::sleep(Duration::from_millis(10));
+                let active = resident.as_mut().unwrap();
+                let state = active.tick(&current).unwrap();
+                assert_eq!(state.output_issues, [None; 2]);
+                if let Some(snapshot) = active.meter_snapshot(current.mode) {
+                    for sample in snapshot.samples {
+                        for (flag, peak) in seen.iter_mut().zip([
+                            sample.input,
+                            sample.outputs[0],
+                            sample.outputs[1],
+                        ]) {
+                            *flag |= peak.is_some_and(|v| v > 0.001);
+                        }
+                    }
+                }
             }
+            assert_eq!(seen, [true; 3], "入力と両出力の合成音ピークを確認");
             assert_eq!(status(0), fixed);
             assert_eq!(status(1).state, DeviceWorkerState::Running);
             assert_eq!(status(1).active_method.as_deref(), Some(method.key()));
             assert_eq!(Settings::load(&path).unwrap(), current);
-            println!("{}: 無音PCMを使って起動・稼働・保存", method.label());
+            println!("{}: 合成音の入力・両出力ピークと稼働・保存", method.label());
         }
         let mut next = current.clone();
         next.outputs[1].selection = OutputSelection {

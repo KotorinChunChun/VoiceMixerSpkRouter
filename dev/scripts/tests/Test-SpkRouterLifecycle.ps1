@@ -103,8 +103,7 @@ function Invoke-SpkCommand {
         if ($null -ne $process) {
             try {
                 if (-not $process.HasExited) {
-                    $process.Kill() # この関数が起動した単発PIDだけを対象にする。
-                    [void]$process.WaitForExit(5000)
+                    if (-not $process.WaitForExit(5000)) { Write-Warning "単発CLIの終了を確認できません。PID $($process.Id)" }
                 }
             } finally { $process.Dispose() }
         }
@@ -176,8 +175,7 @@ function Stop-TestResident {
             }
             $script:resident.Refresh()
             if (-not $script:resident.HasExited) {
-                $script:resident.Kill()
-                [void]$script:resident.WaitForExit(5000)
+                if (-not $script:resident.WaitForExit(5000)) { throw "試験常駐の正常終了を確認できません。PID $($script:resident.Id)" }
             }
         }
     } finally {
