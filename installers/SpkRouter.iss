@@ -5,6 +5,8 @@
 AppId=KotorinToys.VoiceMixerSpkRouter
 AppName=VoiceMixerSpkRouter
 AppVersion={#ProductVersion}
+VersionInfoVersion={#ProductVersion}
+VersionInfoProductTextVersion={#ProductVersion}
 DefaultDirName={localappdata}\Programs\VoiceMixerSpkRouter
 DefaultGroupName=VoiceMixerSpkRouter
 PrivilegesRequired=lowest
@@ -26,7 +28,7 @@ WizardStyle=modern
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 [Files]
 Source: "{#Payload}\maintenance\*"; DestDir: "{tmp}\spk-maintenance"; Flags: dontcopy recursesubdirs
-Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb,spk-settings.json,spk-status.json,spk-instance.lock"
+Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb,spk-settings.json,spk-status.json,spk-instance.lock,spk-router-project.json"
 [Icons]
 Name: "{userprograms}\VoiceMixerSpkRouter"; Filename: "{app}\VoiceMixerSpkRouter.exe"; WorkingDir: "{app}"
 [Run]

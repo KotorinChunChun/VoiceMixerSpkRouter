@@ -2,16 +2,13 @@
 param([switch]$SkipBuild)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'SpkRouter.Common.ps1')
 $project=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location -LiteralPath $project
 try {
-    if(-not $SkipBuild){
-        & (Join-Path $PSScriptRoot 'Build-Portable.ps1') | Out-Host
-        if(-not $?){throw 'アプリの配布ビルドに失敗しました。'}
-    }
-    $info=& (Join-Path $PSScriptRoot 'Build-Portable.ps1') -SkipBuild
+    $info = & (Join-Path $PSScriptRoot 'Build-Portable.ps1') -SkipBuild:$SkipBuild
     $version=$info.Version
-    $definition=Get-Content tool.json -Raw | ConvertFrom-Json
+    $definition = Read-SpkRouterDefinition -ProjectRoot $project
     if($definition.version -ne $version){throw '製品定義の版が異なります。'}
     $stage=Join-Path $project ('release/Installer/staging/'+[guid]::NewGuid().ToString('N'))
     $payload=Join-Path $stage 'VoiceMixerSpkRouter'
@@ -27,13 +24,13 @@ try {
     [IO.File]::WriteAllText((Join-Path $payload 'README.txt'),"スタートメニューのVoiceMixerSpkRouterから起動してください。"+[Environment]::NewLine+"詳しい手順は はじめに.html を開いてください。"+[Environment]::NewLine+"Rust・Node.js・PowerShell 7は不要です。"+[Environment]::NewLine)
     $docs=Join-Path $payload 'docs';[void][IO.Directory]::CreateDirectory($docs)
     Copy-Item -LiteralPath (Join-Path $project 'docs/kotorintoys-integration.md') -Destination $docs
-    & dotnet publish maintenance/SpkRouter.Maintenance.csproj -c Release -r win-x64 --self-contained true -p:DebugType=None -p:DebugSymbols=false -o (Join-Path $payload 'maintenance') --nologo | Out-Host
+    & dotnet publish maintenance/SpkRouter.Maintenance.csproj -c Release -r win-x64 --self-contained true "-p:Version=$version" -p:DebugType=None -p:DebugSymbols=false -o (Join-Path $payload 'maintenance') --nologo | Out-Host
     if($LASTEXITCODE){throw '更新・削除補助の発行に失敗しました。'}
     foreach($file in @('SpkRouter.Maintenance.exe','coreclr.dll','hostfxr.dll','hostpolicy.dll')){
         if(-not(Test-Path -LiteralPath (Join-Path $payload ('maintenance/'+$file)))){throw "ランタイム同梱不足: $file"}
     }
-    $exe=Get-Item -LiteralPath (Join-Path $payload 'VoiceMixerSpkRouter.exe')
-    if($exe.VersionInfo.ProductName -ne $definition.name -or "$($exe.VersionInfo.FileMajorPart).$($exe.VersionInfo.FileMinorPart).$($exe.VersionInfo.FileBuildPart)" -ne $version){throw 'EXEの製品名・版が異なります。'}
+    $helperInfo = (Get-Item -LiteralPath (Join-Path $payload 'maintenance/SpkRouter.Maintenance.exe')).VersionInfo
+    if ((Get-SpkRouterFileVersion $helperInfo) -cne $version) { throw '更新・削除補助の版が異なります。' }
     $all=@(Get-ChildItem -LiteralPath $payload -File -Recurse | Where-Object Name -ne 'SHA256SUMS.txt')
     $hashes=foreach($file in $all|Sort-Object FullName){
         $relative=[IO.Path]::GetRelativePath($payload,$file.FullName).Replace('\','/')
@@ -50,6 +47,12 @@ try {
     & $iscc --quiet-progress "--define=ProductVersion=$version" "--define=Payload=$payload" "--define=OutputDirectory=$output" (Join-Path $project 'installers/SpkRouter.iss') | Out-Host
     if($LASTEXITCODE){throw 'インストーラの作成に失敗しました。'}
     $setup=Join-Path $output "VoiceMixerSpkRouter-$version-setup.exe"
+    $setupInfo = (Get-Item -LiteralPath $setup).VersionInfo
+    if ((Get-SpkRouterFileVersion $setupInfo) -cne $version -or
+        $setupInfo.ProductVersion.TrimEnd() -cne $version -or
+        $setupInfo.ProductVersionRaw -ne $setupInfo.FileVersionRaw) {
+        throw 'インストーラーのファイル版・製品版が異なります。'
+    }
     $hash=(Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText((Join-Path $output 'VoiceMixerSpkRouter-SHA256SUMS.txt'),$hash+'  '+[IO.Path]::GetFileName($setup)+[Environment]::NewLine)
     $catalog=[ordered]@{schemaVersion=1;distributionStatus='published';packages=@([ordered]@{

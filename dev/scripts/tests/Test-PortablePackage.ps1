@@ -3,6 +3,7 @@ param([Parameter(Mandatory)][string]$Zip,[switch]$SmokeTest)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $projectRoot=Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+. (Join-Path $projectRoot 'dev/scripts/SpkRouter.Common.ps1')
 $zipPath=(Resolve-Path -LiteralPath $Zip).Path
 $testRoot=Join-Path $projectRoot ('tmp/portable-release/展開 テスト-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($testRoot)
@@ -56,6 +57,11 @@ $version=Invoke-Cli @('--version')
 $metadata=[IO.File]::ReadAllText((Join-Path $package 'VERSION.txt'))
 if($version -notmatch '^VoiceMixerSpkRouter v([0-9.]+)$' -or -not $metadata.StartsWith($version+"`n")){throw 'EXEと版情報が異なります'}
 $appVersion=$Matches[1]
+$exeInfo = (Get-Item -LiteralPath $exe).VersionInfo
+if ($exeInfo.ProductVersion -cne $appVersion -or (Get-SpkRouterFileVersion $exeInfo) -cne $appVersion -or
+    [IO.Path]::GetFileName($zipPath) -cne "VoiceMixerSpkRouter-v$appVersion-windows-x64.zip") {
+    throw 'EXEのファイル版・製品版またはZIP名が版情報と異なります。'
+}
 $smokePassed=$false
 if($SmokeTest){
  if(@(Get-Process -Name voicemixer-spk -ErrorAction SilentlyContinue).Count -ne 0){throw '利用中のSpkRouterを正常終了してから、専用展開先の起動試験を行ってください'}

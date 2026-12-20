@@ -2,10 +2,12 @@
 param([switch]$SkipBuild)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'SpkRouter.Common.ps1')
 $projectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location -LiteralPath $projectRoot
 try {
-    $version = (([IO.File]::ReadAllText((Join-Path $projectRoot 'Cargo.toml')) | Select-String 'version = "([0-9.]+)"').Matches[0].Groups[1].Value)
+    $definition = Read-SpkRouterDefinition -ProjectRoot $projectRoot
+    $version = $definition.version
     $target = 'x86_64-pc-windows-msvc'
     $buildRoot = Join-Path $projectRoot 'target/portable'
     $executable = Join-Path $buildRoot "$target/release/voicemixer-spk.exe"
@@ -19,16 +21,16 @@ try {
             # 空のENCODED_RUSTFLAGSでも通常のRUSTFLAGSより優先されるため、同じ指定を明示する。
             $env:CARGO_ENCODED_RUSTFLAGS = "-C$([char]31)target-feature=+crt-static"
             $env:CARGO_TARGET_DIR = $buildRoot
-            & cargo build --locked --release --target $target --bin voicemixer-spk
+            & cargo build --locked --release --target $target --bin voicemixer-spk | Out-Host
             if ($LASTEXITCODE -ne 0) { throw '配布EXEのビルドに失敗しました。' }
         } finally {
             [Environment]::SetEnvironmentVariable('RUSTFLAGS',$savedFlags,'Process')
             [Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS',$savedEncoded,'Process')
             [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR',$savedTarget,'Process')
         }
-        & npm --prefix browser-extension ci
+        & npm --prefix browser-extension ci | Out-Host
         if ($LASTEXITCODE -ne 0) { throw '拡張の依存導入に失敗しました。' }
-        & npm --prefix browser-extension run build
+        & npm --prefix browser-extension run build | Out-Host
         if ($LASTEXITCODE -ne 0) { throw '拡張のビルドに失敗しました。' }
     }
     $audioOutput = Join-Path $buildRoot 'audio-output'
@@ -38,6 +40,12 @@ try {
     $extension = Join-Path $projectRoot 'browser-extension/dist'
     foreach ($required in @($executable,(Join-Path $extension 'manifest.json'),(Join-Path $audioOutput 'OutputBackendsProbe.exe'),(Join-Path $audioOutput 'portaudio_x64.dll'))) {
         if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "成果物がありません: $required" }
+    }
+    $exeVersion = (Get-Item -LiteralPath $executable).VersionInfo
+    if ($exeVersion.ProductName -cne $definition.name -or
+        $exeVersion.ProductVersion -cne $version -or
+        (Get-SpkRouterFileVersion $exeVersion) -cne $version) {
+        throw '配布EXEの製品名・版が製品定義と異なります。'
     }
     $output = Join-Path $projectRoot 'release/Publish'
     $stage = Join-Path $output ('staging/' + [guid]::NewGuid().ToString('N'))

@@ -1,12 +1,15 @@
 #Requires -Version 7.0
-param([Parameter(Mandatory)][string]$Installer,[string]$PreviousInstaller)
+param([Parameter(Mandatory)][string]$Installer,[string]$PreviousInstaller,[string]$PackageCatalog)
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 $setup=(Resolve-Path -LiteralPath $Installer).Path
 $project=Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
-$expectedVersion=(Get-Content -LiteralPath (Join-Path $project 'tool.json') -Raw | ConvertFrom-Json).version
+. (Join-Path $project 'dev/scripts/SpkRouter.Common.ps1')
+$definition = Read-SpkRouterDefinition -ProjectRoot $project
+$expectedVersion = $definition.version
 $root=Join-Path $project ('tmp/installer-tests/検証 '+[guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($root)
 $install=Join-Path $root '導入先 日本語';$exe=Join-Path $install 'VoiceMixerSpkRouter.exe'
 $config=Join-Path $install 'spk-settings.json'
+$history=Join-Path $install 'recordings/訂正試験.fixture'
 $registry='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KotorinToys.VoiceMixerSpkRouter_is1'
 $shortcut=Join-Path ([Environment]::GetFolderPath('Programs')) 'VoiceMixerSpkRouter.lnk'
 if(Test-Path -LiteralPath $registry){throw '既存の正式導入があります。検証で変更しません。'}
@@ -60,11 +63,11 @@ function Uninstall {
  $script:number++
  Run (Join-Path $install 'unins000.exe') @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG="'+(Join-Path $root ("uninstall-$script:number.log"))+'"'))
 }
-function StartApp {
+function StartApp([string]$Version) {
  $script:process=Start-Process -FilePath $exe -ArgumentList @('--startup','--launch-origin','via_kotorintoys') -WorkingDirectory $install -WindowStyle Hidden -PassThru
  $deadline=[DateTime]::UtcNow.AddSeconds(15);$reply=$null
  do{try{$reply=Send 'status'}catch{Start-Sleep -Milliseconds 80}}while($null -eq $reply -and [DateTime]::UtcNow -lt $deadline)
- Check ($null -ne $reply -and $reply.ready -and $reply.pid -eq $script:process.Id -and $reply.launchOrigin -eq 'via_kotorintoys') '正式導入EXEの管理準備完了'
+ Check ($null -ne $reply -and $reply.ready -and $reply.pid -eq $script:process.Id -and $reply.launchOrigin -eq 'via_kotorintoys' -and $reply.version -ceq $Version) '正式導入EXEの管理準備完了'
 }
 function StopApp {
  Check ((Send 'stop').result -eq 'accepted' -and $script:process.WaitForExit(15000)) '管理契約から正常終了'
@@ -92,12 +95,24 @@ function ShowSettings {
  throw '設定画面が表示されません'
 }
 try {
+ if ($PackageCatalog) {
+  $catalog = Get-Content -LiteralPath $PackageCatalog -Raw | ConvertFrom-Json
+  $package = @($catalog.packages)
+  Check ($package.Count -eq 1 -and $package[0].id -ceq $definition.id -and $package[0].appId -ceq $definition.appId -and
+      $package[0].version -ceq $expectedVersion -and $package[0].file -ceq [IO.Path]::GetFileName($setup) -and
+      $package[0].sha256 -ceq (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()) '配布台帳の製品ID・版・ファイル名・SHA-256'
+  if ($package[0].signature -ceq 'unsigned-public-build') {
+   Check ((Get-AuthenticodeSignature -LiteralPath $setup).Status -eq 'NotSigned') '配布台帳とインストーラーの未署名状態が一致'
+  }
+ }
  $first=if($PreviousInstaller){(Resolve-Path -LiteralPath $PreviousInstaller).Path}else{$setup}
  Check ((Install $first) -eq 0) '初回のサイレント導入'
  Check ((Test-Path -LiteralPath $registry) -and (Get-ItemProperty -LiteralPath $registry).InstallLocation.TrimEnd('\') -eq $install) 'HKCUの正式登録と日本語・空白入り導入先'
  Check ((Test-Path -LiteralPath $shortcut) -and (Test-Path -LiteralPath (Join-Path $install 'tool.json'))) 'ショートカットと製品定義を同梱'
  Check (-not(Test-Path -LiteralPath $config)) '配布設定やトークンを持ち込まない'
- StartApp
+ $firstVersion = Get-SpkRouterFileVersion ((Get-Item -LiteralPath $exe).VersionInfo)
+ Check ((Get-ItemProperty -LiteralPath $registry).DisplayVersion -ceq $firstVersion) '初回登録とEXEの版が一致'
+ StartApp $firstVersion
  Check ([InstallerWindow]::FindWindow('VoiceMixerSpkSettingsV1',[NullString]::Value) -eq [IntPtr]::Zero) '本体からは無表示で起動'
  $settings=Get-Content -LiteralPath $config -Raw|ConvertFrom-Json
  Check ($settings.mode -eq 'stopped' -and $settings.outputs.Count -eq 2 -and @($settings.outputs|Where-Object enabled).Count -eq 0) '初回設定は停止・2出力OFF'
@@ -106,7 +121,10 @@ try {
  $settings.input_enabled[2]=$false
  $settings|ConvertTo-Json -Depth 20|Set-Content -LiteralPath $config -Encoding utf8NoBOM
  $hash=(Get-FileHash -LiteralPath $config).Hash
- StartApp
+ [void][IO.Directory]::CreateDirectory((Split-Path -Parent $history))
+ [IO.File]::WriteAllText($history, '訂正更新の履歴保持を試す合成データ')
+ $historyHash=(Get-FileHash -LiteralPath $history).Hash
+ StartApp $firstVersion
  $window=ShowSettings
  Check ($window -ne [IntPtr]::Zero) 'CLIで既存プロセスの設定画面を表示'
  $field=[InstallerWindow]::GetDlgItem($window,340)
@@ -120,15 +138,20 @@ try {
  $process.Dispose();$process=$null
  Check ((Get-FileHash -LiteralPath $config).Hash -eq $hash) '更新後も設定・トークンの全バイトを保持'
  $versionInfo=(Get-Item $exe).VersionInfo
- Check ("$($versionInfo.FileMajorPart).$($versionInfo.FileMinorPart).$($versionInfo.FileBuildPart)" -eq $expectedVersion) '更新先EXEの版を確認'
- StartApp
+ Check ((Get-SpkRouterFileVersion $versionInfo) -ceq $expectedVersion -and $versionInfo.ProductVersion -ceq $expectedVersion) '更新先EXEのファイル版と製品版を確認'
+ $installedDefinition = Read-SpkRouterDefinition -ProjectRoot $install
+ Check ((Get-ItemProperty -LiteralPath $registry).DisplayVersion -ceq $expectedVersion -and
+     $installedDefinition.version -ceq $expectedVersion -and $installedDefinition.id -ceq $definition.id -and
+     $installedDefinition.appId -ceq $definition.appId) '更新後の導入登録と製品定義の版・製品ID'
+ Check ((Get-FileHash -LiteralPath $history).Hash -ceq $historyHash) '更新後も合成履歴を保持'
+ StartApp $expectedVersion
  Check ((Get-FileHash -LiteralPath $config).Hash -eq $hash) '更新後の再起動と設定再利用'
  StopApp
  Check ((Uninstall) -eq 0) 'サイレント削除'
  Check (-not(Test-Path -LiteralPath $exe) -and -not(Test-Path -LiteralPath $registry) -and -not(Test-Path -LiteralPath $shortcut)) '本体・導入登録・ショートカットを削除'
  Check ((Get-FileHash -LiteralPath $config).Hash -eq $hash) '削除後も設定・トークンを保持'
  Check ((Install $setup) -eq 0) '同じ導入先へ再導入'
- StartApp
+ StartApp $expectedVersion
  Check ((Get-FileHash -LiteralPath $config).Hash -eq $hash) '再導入後に以前の設定を再利用'
  StopApp
  Check ((Uninstall) -eq 0) '検証用の正式導入を解除'
